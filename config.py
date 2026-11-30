@@ -1,4 +1,4 @@
-"""Configuration settings for the MCP server and external integrations."""
+"""Configuration settings for the MCP server and support_ai-backend HTTP integration."""
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,21 +18,11 @@ class Settings:
     SERVER_NAME: str = os.getenv("MCP_SERVER_NAME", "Multi-Tenant Support AI")
     DATA_DIR: Path = BASE_DIR / "data"
 
-    # PostgreSQL Database Settings (aligned with support_ai-backend)
-    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
-    PGHOST: str = os.getenv("PGHOST", "localhost")
-    PGPORT: str = os.getenv("PGPORT", "5433")
-    PGDATABASE: str = os.getenv("PGDATABASE", "support_ai_db")
-    PGUSER: str = os.getenv("PGUSER", "postgres")
-    PGPASSWORD: str = os.getenv("PGPASSWORD", "postgres")
-    PGSSLMODE: str = os.getenv("PGSSLMODE", "prefer")
-    SCHEMA: str = os.getenv("PGSCHEMA", "public")
-
-    # Fallback to mock data if PostgreSQL is unreachable (useful for dev & tests)
-    USE_MOCK_FALLBACK: bool = os.getenv("USE_MOCK_FALLBACK", "true").lower() in ("true", "1", "yes")
-
-    # Contract v3.0 Section 2.C: User Context Resolution (GET /auth/me)
+    # Support AI Backend REST API Integration
     BACKEND_URL: str = os.getenv("BACKEND_URL", "http://localhost:8000")
+    BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "10.0"))
+
+    # Contract v3.0 Section 2.C: User Context Resolution (GET /api/v1/auth/me)
     AUTH_ME_URL: str = os.getenv("AUTH_ME_URL", "")
     AUTH_VERIFY_URL: str = os.getenv("AUTH_VERIFY_URL", "")
     VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()

@@ -1,3 +1,17 @@
-from data.mock_tickets import MOCK_TICKETS
+from data.mock_identities import (
+    ALICE_CONTEXT,
+    BOB_CONTEXT,
+    CHARLIE_CONTEXT,
+    DAVE_CONTEXT,
+    IDENTITIES,
+    IDENTITIES_BY_USER_ID,
+)
 
-__all__ = ["MOCK_TICKETS"]
+__all__ = [
+    "ALICE_CONTEXT",
+    "BOB_CONTEXT",
+    "CHARLIE_CONTEXT",
+    "DAVE_CONTEXT",
+    "IDENTITIES",
+    "IDENTITIES_BY_USER_ID",
+]

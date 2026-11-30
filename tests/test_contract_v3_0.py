@@ -1,6 +1,21 @@
-"""Comprehensive unit test suite for Team Contract v3.0 Locked."""
+"""Comprehensive unit test suite for Team Contract v3.0 Locked (REST-delegated MCP)."""
 import unittest
+from unittest.mock import MagicMock, patch
 
+from data.mock_identities import (
+    ALICE_CONTEXT,
+    BOB_CONTEXT,
+    CHARLIE_CONTEXT,
+    DAVE_CONTEXT,
+)
+from services.backend_client import BackendHttpClient
+from tests.mock_backend import (
+    CHARLIE_INVOICE_ID,
+    CHARLIE_TICKET_ID,
+    ORG_B_CUSTOMER_ID,
+    OTHER_ORG_A_TICKET_ID,
+    build_mock_transport,
+)
 from tools.tickets import (
     add_internal_note,
     check_health,
@@ -12,18 +27,10 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from data.mock_identities import (
-    ALICE_CONTEXT,
-    BOB_CONTEXT,
-    CHARLIE_CONTEXT,
-    DAVE_CONTEXT,
-)
 from utils.auth import (
     decode_raw_jwt_claims,
     generate_approval_hmac,
-    generate_approval_token,
     generate_jwt,
-    get_live_user_context,
     has_permission,
     resolve_auth_me,
     update_live_user_role,
@@ -35,7 +42,6 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
     """Tests Section 1 & Section 2: Deterministic Identities, Lean Tokens, /auth/me."""
 
     def test_deterministic_identities_and_metadata(self):
-        # Alice (Org_Admin, Org A)
         self.assertEqual(ALICE_CONTEXT["user_id"], "aaaaaaa1-1111-1111-1111-111111111111")
         self.assertEqual(ALICE_CONTEXT["org_id"], "11111111-1111-1111-1111-111111111111")
         self.assertIsNone(ALICE_CONTEXT["customer_id"])
@@ -43,19 +49,16 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
         self.assertEqual(ALICE_CONTEXT["permissions"], ["*"])
         self.assertIn("admin_only", ALICE_CONTEXT["authorized_kb_tiers"])
 
-        # Bob (Support_Agent, Org A)
         self.assertEqual(BOB_CONTEXT["user_id"], "bbbbbbb1-1111-1111-1111-111111111111")
         self.assertIsNone(BOB_CONTEXT["customer_id"])
         self.assertIn("ticket.read:org", BOB_CONTEXT["permissions"])
         self.assertIn("ticket.note:write", BOB_CONTEXT["permissions"])
 
-        # Charlie (End_Customer, Org A) - distinct customer_id
         self.assertEqual(CHARLIE_CONTEXT["user_id"], "ccccccc1-1111-1111-1111-111111111111")
         self.assertEqual(CHARLIE_CONTEXT["customer_id"], "ccccccc2-2222-2222-2222-222222222222")
         self.assertIn("ticket.read:own", CHARLIE_CONTEXT["permissions"])
         self.assertEqual(CHARLIE_CONTEXT["authorized_kb_tiers"], ["public"])
 
-        # Dave (Org_Admin, Org B)
         self.assertEqual(DAVE_CONTEXT["user_id"], "ddddddd2-2222-2222-2222-222222222222")
         self.assertEqual(DAVE_CONTEXT["org_id"], "22222222-2222-2222-2222-222222222222")
 
@@ -69,8 +72,6 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
         self.assertEqual(raw_claims["aud"], "support-ai-services")
         self.assertIn("exp", raw_claims)
         self.assertIn("iat", raw_claims)
-
-        # Must NOT be statically baked into lean token
         self.assertNotIn("role", raw_claims)
         self.assertNotIn("org_id", raw_claims)
         self.assertNotIn("permissions", raw_claims)
@@ -84,7 +85,6 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
         self.assertEqual(verified["role"], "Org_Admin")
         self.assertIn("*", verified["permissions"])
 
-        # Instant permission revocation
         try:
             update_live_user_role(alice_uuid, new_role="Auditor", new_permissions=["ticket.read:org"])
             updated_verified = verify_jwt(token)
@@ -95,7 +95,8 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
 
     def test_auth_me_endpoint_resolution(self):
         """Verify GET /auth/me resolution schema and disabled user handling (Section 2.C)."""
-        status_code, me_data = resolve_auth_me("alice")
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+            status_code, me_data = resolve_auth_me("alice")
         self.assertEqual(status_code, 200)
         self.assertEqual(me_data["id"], ALICE_CONTEXT["user_id"])
         self.assertEqual(me_data["email"], "alice@orga.com")
@@ -106,37 +107,44 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
         self.assertEqual(me_data["permissions"], ["*"])
         self.assertEqual(me_data["authorized_kb_tiers"], ["public", "internal_staff", "admin_only"])
 
-        # Test disabled user returns 401 UNAUTHORIZED
         disabled_context = dict(ALICE_CONTEXT)
         disabled_context["is_active"] = False
-        status_code, err_data = resolve_auth_me(disabled_context)
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+            status_code, err_data = resolve_auth_me(disabled_context)
         self.assertEqual(status_code, 401)
         self.assertEqual(err_data["error"]["code"], "UNAUTHORIZED")
         self.assertEqual(err_data["error"]["message"], "Account is disabled")
 
 
-class TestContractV30HealthProbes(unittest.TestCase):
+class TestContractV30HealthProbes(unittest.IsolatedAsyncioTestCase):
     """Tests Section 3.C: Liveness vs Readiness Probes."""
+
+    def setUp(self) -> None:
+        transport, _ = build_mock_transport()
+        BackendHttpClient.set_transport(transport)
+
+    def tearDown(self) -> None:
+        BackendHttpClient.set_transport(None)
 
     def test_liveness_probe(self):
         live = check_liveness()
         self.assertEqual(live, {"status": "alive"})
 
-    def test_readiness_probe(self):
-        ready = check_readiness()
+    async def test_readiness_probe(self):
+        ready = await check_readiness()
         self.assertEqual(ready["status"], "ready")
 
-    def test_legacy_health_probe(self):
-        health = check_health()
+    async def test_legacy_health_probe(self):
+        health = await check_health()
         self.assertEqual(health["status"], "available")
-        self.assertEqual(health["version"], "1.0.0")
+        self.assertEqual(health["backend"], "connected")
+        self.assertEqual(health["version"], "2.0.0")
 
 
 class TestContractV30RBACAndCanonicalPermissions(unittest.TestCase):
     """Tests Section 4: Canonical Permission Catalog enforcement."""
 
     def test_has_permission_checks_permissions_not_roles(self):
-        # Custom user with only refund.issue permission
         auditor_user = {
             "user_id": "cust-auditor-1111",
             "role": "Custom_Auditor",
@@ -145,101 +153,96 @@ class TestContractV30RBACAndCanonicalPermissions(unittest.TestCase):
         self.assertTrue(has_permission(auditor_user, "refund.issue"))
         self.assertFalse(has_permission(auditor_user, "ticket.note:write"))
 
-        # Wildcard user has all permissions
         admin_user = {"role": "Custom_Role", "permissions": ["*"]}
         self.assertTrue(has_permission(admin_user, "ticket.read:org"))
         self.assertTrue(has_permission(admin_user, "refund.issue"))
 
 
-class TestContractV30The6CanonicalTools(unittest.TestCase):
-    """Tests Section 6: The 6 Canonical MCP Tools and Negative Test Matrix."""
+class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
+    """Tests Section 6: The 6 Canonical MCP Tools and Negative Test Matrix over Backend REST."""
 
-    def test_tool1_get_ticket_details(self):
-        # Charlie views own ticket
-        res1 = get_ticket_details(101, user_context=CHARLIE_CONTEXT)
+    def setUp(self) -> None:
+        transport, self.state = build_mock_transport()
+        BackendHttpClient.set_transport(transport)
+        self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
+        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
+        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
+
+    def tearDown(self) -> None:
+        BackendHttpClient.set_transport(None)
+
+    async def test_tool1_get_ticket_details(self):
+        res1 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.charlie_tok)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
-        # Charlie viewing other's ticket -> 404 NOT_FOUND
-        res2 = get_ticket_details(102, user_context=CHARLIE_CONTEXT)
+        res2 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.charlie_tok)
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "NOT_FOUND")
 
-        # Cross-Tenant Ticket Access: Dave (Org B) -> Org A ticket -> 404 NOT_FOUND
-        res3 = get_ticket_details(101, user_context=DAVE_CONTEXT)
+        res3 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.dave_tok)
         self.assertFalse(res3.get("success"))
         self.assertEqual(res3["error"]["code"], "NOT_FOUND")
 
-        # Bob (Staff with ticket.read:org) views any Org A ticket
-        res4 = get_ticket_details(102, user_context=BOB_CONTEXT)
+        res4 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.bob_tok)
         self.assertTrue(res4.get("success"))
 
-    def test_tool2_search_tickets(self):
-        res1 = search_tickets(query="renewal", user_context=BOB_CONTEXT)
+    async def test_tool2_search_tickets(self):
+        res1 = await search_tickets(query="renewal", category="billing", session_token=self.bob_tok)
         self.assertTrue(res1.get("success"))
         self.assertGreaterEqual(len(res1["data"]), 1)
 
-        # Charlie searches strictly own tickets
-        res2 = search_tickets(query="authentication", user_context=CHARLIE_CONTEXT)
+        res2 = await search_tickets(query="authentication", session_token=self.charlie_tok)
         self.assertTrue(res2.get("success"))
         self.assertEqual(len(res2["data"]), 0)
 
-    def test_tool3_create_ticket(self):
-        # Customer caller: customer_id bound automatically from JWT
-        res1 = create_ticket(
+    async def test_tool3_create_ticket(self):
+        res1 = await create_ticket(
             title="Customer Mobile Bug",
             description="App crashes on checkout screen.",
             category="technical",
             customer_id="spoofed_id",
-            user_context=CHARLIE_CONTEXT,
+            session_token=self.charlie_tok,
         )
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
         self.assertEqual(res1["data"]["status"], "open")
 
-        # Staff caller with cross-tenant customer -> 404 NOT_FOUND
-        res2 = create_ticket(
+        res2 = await create_ticket(
             title="Cross-tenant assignment",
             description="Assigning to Org B customer.",
             category="billing",
-            customer_id="cust_b_3333-3333-3333-333333333333",
-            user_context=BOB_CONTEXT,
+            customer_id=ORG_B_CUSTOMER_ID,
+            session_token=self.bob_tok,
         )
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "NOT_FOUND")
 
-    def test_tool4_update_ticket_status(self):
-        from data.mock_tickets import MOCK_TICKETS
-
-        # Customer closing own resolved ticket -> Allowed
-        MOCK_TICKETS[101]["status"] = "resolved"
-        res1 = update_ticket_status(101, "closed", user_context=CHARLIE_CONTEXT)
+    async def test_tool4_update_ticket_status(self):
+        self.state.tickets[CHARLIE_TICKET_ID]["status"] = "resolved"
+        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "closed", session_token=self.charlie_tok)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "closed")
 
-        # Customer reopening ticket -> 403 FORBIDDEN (Section 8 Negative Matrix)
-        res2 = update_ticket_status(101, "in_progress", user_context=CHARLIE_CONTEXT)
+        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", session_token=self.charlie_tok)
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
 
-        # Customer closing other's ticket -> 404 NOT_FOUND (Section 8 Negative Matrix)
-        res3 = update_ticket_status(102, "closed", user_context=CHARLIE_CONTEXT)
+        res3 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "closed", session_token=self.charlie_tok)
         self.assertFalse(res3.get("success"))
         self.assertEqual(res3["error"]["code"], "NOT_FOUND")
 
-        # Invalid state transition -> 409 CONFLICT
-        res4 = update_ticket_status(102, "open", user_context=BOB_CONTEXT)
+        res4 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", session_token=self.bob_tok)
         self.assertFalse(res4.get("success"))
         self.assertEqual(res4["error"]["code"], "CONFLICT")
 
-    def test_tool5_add_internal_note(self):
-        # Customer reading/writing notes -> 403 FORBIDDEN (Section 8 Negative Matrix)
-        res1 = add_internal_note(101, "Customer forbidden note", user_context=CHARLIE_CONTEXT)
+    async def test_tool5_add_internal_note(self):
+        res1 = await add_internal_note(CHARLIE_TICKET_ID, "Customer forbidden note", session_token=self.charlie_tok)
         self.assertFalse(res1.get("success"))
         self.assertEqual(res1["error"]["code"], "FORBIDDEN")
 
-        # Staff note write -> Success and shape verification
-        res2 = add_internal_note(101, "Staff investigation note.", user_context=BOB_CONTEXT)
+        res2 = await add_internal_note(CHARLIE_TICKET_ID, "Staff investigation note.", session_token=self.bob_tok)
         self.assertTrue(res2.get("success"))
         data = res2["data"]
         self.assertIn("id", data)
@@ -248,68 +251,63 @@ class TestContractV30The6CanonicalTools(unittest.TestCase):
         self.assertIn("author_id", data)
         self.assertEqual(data["note"], "Staff investigation note.")
 
-    def test_tool6_issue_refund(self):
-        # Staff Privilege Escalation: Bob lacks refund.issue -> 403 FORBIDDEN (Section 8 Negative Matrix)
-        res1 = issue_refund(
-            invoice_id="inv_org_a_001",
+    async def test_tool6_issue_refund(self):
+        res1 = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
             reason="Customer request",
             idempotency_key="idemp_bob_refund_v3",
-            user_context=BOB_CONTEXT,
+            session_token=self.bob_tok,
         )
         self.assertFalse(res1.get("success"))
         self.assertEqual(res1["error"]["code"], "FORBIDDEN")
 
-        # Unapproved refund > $100 -> 403 FORBIDDEN (Section 8 Negative Matrix)
-        res2 = issue_refund(
-            invoice_id="inv_org_a_001",
+        res2 = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
             amount="250.00",
             reason="Large unapproved refund",
             idempotency_key="idemp_alice_unapproved_v3",
             approval_token=None,
-            user_context=ALICE_CONTEXT,
+            session_token=self.alice_tok,
         )
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
 
-        # Approved refund > $100 with valid HMAC token -> Success
         hmac_token = generate_approval_hmac(
-            invoice_id="inv_org_a_001",
+            invoice_id=CHARLIE_INVOICE_ID,
             amount=150.00,
             org_id=ALICE_CONTEXT["org_id"],
             approver_id=ALICE_CONTEXT["user_id"],
         )
-        res3 = issue_refund(
-            invoice_id="inv_org_a_001",
+        res3 = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
             amount="150.00",
             reason="Approved refund via HMAC token",
             idempotency_key="idemp_alice_hmac_v3",
             approval_token=hmac_token,
-            user_context=ALICE_CONTEXT,
+            session_token=self.alice_tok,
         )
         self.assertTrue(res3.get("success"))
         self.assertEqual(res3["data"]["status"], "partially_refunded")
 
-        # Idempotency check returns cached response
-        res3_cached = issue_refund(
-            invoice_id="inv_org_a_001",
+        res3_cached = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
             amount="150.00",
             reason="Approved refund via HMAC token",
             idempotency_key="idemp_alice_hmac_v3",
             approval_token=hmac_token,
-            user_context=ALICE_CONTEXT,
+            session_token=self.alice_tok,
         )
         self.assertTrue(res3_cached.get("success"))
-        self.assertEqual(res3_cached["data"]["refund_details"]["idempotency_key"], "idemp_alice_hmac_v3")
+        self.assertEqual(res3_cached["data"]["idempotency_key"], "idemp_alice_hmac_v3")
 
-        # Single-use consumption: Replaying consumed token -> 403 FORBIDDEN
-        res4 = issue_refund(
-            invoice_id="inv_org_a_001",
+        res4 = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
             amount="150.00",
             reason="Attempting reuse of consumed token",
             idempotency_key="idemp_alice_replayed_token_v3",
             approval_token=hmac_token,
-            user_context=ALICE_CONTEXT,
+            session_token=self.alice_tok,
         )
         self.assertFalse(res4.get("success"))
         self.assertEqual(res4["error"]["code"], "FORBIDDEN")

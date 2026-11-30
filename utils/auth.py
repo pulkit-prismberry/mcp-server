@@ -16,12 +16,32 @@ _REQUEST_VERIFIED_CTX: ContextVar[Optional[dict[str, Any]]] = ContextVar(
     default=None,
 )
 
+_REQUEST_BEARER_TOKEN: ContextVar[Optional[str]] = ContextVar(
+    "_REQUEST_BEARER_TOKEN",
+    default=None,
+)
+
 UNTRUSTED_LLM_IDENTITY_FIELDS: frozenset[str] = frozenset({"org_id", "user_id", "tenant_id"})
 
 
 def strip_untrusted_identity_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of payload with any LLM-supplied tenant/user identity fields removed."""
     return {k: v for k, v in payload.items() if k not in UNTRUSTED_LLM_IDENTITY_FIELDS}
+
+
+def get_request_bearer_token() -> Optional[str]:
+    """Return the verified bearer token for the current tool execution context."""
+    return _REQUEST_BEARER_TOKEN.get()
+
+
+def normalize_bearer_token(token: Optional[str]) -> Optional[str]:
+    """Strip optional 'Bearer ' prefix and whitespace from a token string."""
+    if not token or not isinstance(token, str):
+        return None
+    raw = token.strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    return raw or None
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +86,7 @@ def has_permission(user_context: Optional[dict[str, Any]], required_permission: 
         "notes:create": ["ticket.note:write"],
         "tickets:read_own": ["ticket.read:own"],
         "tickets:create": ["ticket.write:own", "ticket.write:org"],
-        "tickets:close_own": ["ticket.status:update"],
+        "tickets:close_own": ["ticket.status:close_own"],
     }
     for perm in perms:
         if required_permission in legacy_map.get(perm, []):
@@ -83,15 +103,8 @@ def get_identity_by_uuid(user_id: str) -> Optional[dict[str, Any]]:
 
 
 def get_live_user_context(user_id: str) -> Optional[dict[str, Any]]:
-    """Dynamically resolve live user context (org_id, role, permissions, customer_id, email) from live store (Section 2.B & 2.D)."""
-    ctx = get_identity_by_uuid(user_id)
-    if ctx is not None:
-        return ctx
-    try:
-        from db.ticket_repository import TicketRepository
-        return TicketRepository.get_user_context_by_id(str(user_id).strip())
-    except Exception:
-        return None
+    """Dynamically resolve live user context from local store for offline unit tests (Section 2.B & 2.D)."""
+    return get_identity_by_uuid(user_id)
 
 
 def update_live_user_role(
@@ -279,32 +292,8 @@ def _validate_verified_context(ctx: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def verify_token_via_backend(
-    token: str,
-    verify_url: Optional[str] = None,
-    timeout: Optional[float] = None,
-) -> dict[str, Any]:
-    """Resolve and verify caller context via backend `GET /api/v1/auth/me` (Contract v3.0 Section 2.C)."""
-    url = (
-        verify_url
-        or settings.AUTH_ME_URL
-        or settings.AUTH_VERIFY_URL
-        or f"{settings.BACKEND_URL.rstrip('/')}/api/v1/auth/me"
-    )
-    req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
-
-    try:
-        response = httpx.get(
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=req_timeout,
-        )
-    except httpx.HTTPError as exc:
-        raise AuthVerificationError(
-            f"Auth verification service unreachable: {exc}",
-            code="SERVICE_UNAVAILABLE",
-        ) from exc
-
+def _parse_auth_me_response(response: httpx.Response) -> dict[str, Any]:
+    """Validate and normalize HTTP response from GET /api/v1/auth/me."""
     if response.status_code in (401, 403):
         try:
             err_body = response.json()
@@ -328,7 +317,6 @@ def verify_token_via_backend(
     except Exception as exc:
         raise AuthVerificationError("Malformed JSON from GET /auth/me.") from exc
 
-    # Support either flat Contract v3.0 /auth/me payload or {"data": {...}} / {"user": {...}} envelope
     if isinstance(data, dict):
         if isinstance(data.get("data"), dict):
             data = data["data"]
@@ -338,24 +326,79 @@ def verify_token_via_backend(
     return _validate_verified_context(data)
 
 
+def verify_token_via_backend(
+    token: str,
+    verify_url: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    """Resolve and verify caller context via backend `GET /api/v1/auth/me` (Contract v3.0 Section 2.C)."""
+    url = (
+        verify_url
+        or settings.AUTH_ME_URL
+        or settings.AUTH_VERIFY_URL
+        or f"{settings.BACKEND_URL.rstrip('/')}/api/v1/auth/me"
+    )
+    req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
+    raw_token = normalize_bearer_token(token) or token
+
+    try:
+        response = httpx.get(
+            url,
+            headers={"Authorization": f"Bearer {raw_token}"},
+            timeout=req_timeout,
+        )
+    except httpx.HTTPError as exc:
+        raise AuthVerificationError(
+            f"Auth verification service unreachable: {exc}",
+            code="SERVICE_UNAVAILABLE",
+        ) from exc
+
+    return _parse_auth_me_response(response)
+
+
+async def verify_token_via_backend_async(
+    token: str,
+    verify_url: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> dict[str, Any]:
+    """Async resolution of caller context via backend `GET /api/v1/auth/me` using httpx.AsyncClient."""
+    from services.backend_client import BackendHttpClient
+
+    url = (
+        verify_url
+        or settings.AUTH_ME_URL
+        or settings.AUTH_VERIFY_URL
+        or f"{settings.BACKEND_URL.rstrip('/')}/api/v1/auth/me"
+    )
+    req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
+    raw_token = normalize_bearer_token(token) or token
+
+    client_kwargs: dict[str, Any] = {"timeout": req_timeout}
+    transport = BackendHttpClient.get_transport()
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            response = await client.get(
+                url,
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+    except httpx.HTTPError as exc:
+        raise AuthVerificationError(
+            f"Auth verification service unreachable: {exc}",
+            code="SERVICE_UNAVAILABLE",
+        ) from exc
+
+    return _parse_auth_me_response(response)
+
+
 def verify_session_token(
     token: str,
     mode: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Verify a session token and return a validated user context (user_id, org_id, role).
-
-    Modes:
-    - 'remote': Strictly calls backend GET /auth/me with Authorization: Bearer <token>.
-    - 'local': Strictly verifies HS256 Lean JWT locally and resolves live user context.
-    - 'auto': Calls GET /auth/me if AUTH_ME_URL / AUTH_VERIFY_URL is configured; otherwise local HS256.
-    """
-    if not token or not isinstance(token, str) or not token.strip():
-        raise AuthVerificationError("Missing session token.")
-
-    raw_token = token.strip()
-    if raw_token.lower().startswith("bearer "):
-        raw_token = raw_token[7:].strip()
-
+    """Verify a session token and return a validated user context (user_id, org_id, role)."""
+    raw_token = normalize_bearer_token(token)
     if not raw_token:
         raise AuthVerificationError("Missing session token.")
 
@@ -365,6 +408,32 @@ def verify_session_token(
 
     if resolved_mode == "remote":
         return verify_token_via_backend(raw_token)
+
+    try:
+        ctx = verify_jwt(raw_token)
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthVerificationError("Session token has expired.") from exc
+    except Exception as exc:
+        raise AuthVerificationError(f"Invalid session token: {exc}") from exc
+
+    return _validate_verified_context(ctx)
+
+
+async def verify_session_token_async(
+    token: str,
+    mode: Optional[str] = None,
+) -> dict[str, Any]:
+    """Async session token verification supporting remote GET /api/v1/auth/me and local Lean JWT."""
+    raw_token = normalize_bearer_token(token)
+    if not raw_token:
+        raise AuthVerificationError("Missing session token.")
+
+    resolved_mode = (mode or settings.VERIFY_TOKEN_MODE or "auto").lower()
+    if resolved_mode == "auto":
+        resolved_mode = "remote" if (settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL) else "local"
+
+    if resolved_mode == "remote":
+        return await verify_token_via_backend_async(raw_token)
 
     try:
         ctx = verify_jwt(raw_token)
@@ -436,13 +505,7 @@ def _is_approval_token_consumed(token_str: str, sig_or_hash: Optional[str] = Non
     if token_str in CONSUMED_APPROVAL_TOKENS:
         return True
     key = sig_or_hash or _token_sha256(token_str)
-    if key in CONSUMED_APPROVAL_TOKENS:
-        return True
-    try:
-        from db.ticket_repository import TicketRepository
-        return TicketRepository.is_approval_token_consumed(key, org_id=org_id)
-    except Exception:
-        return False
+    return key in CONSUMED_APPROVAL_TOKENS
 
 
 def _mark_approval_token_consumed(token_str: str, sig_or_hash: Optional[str] = None) -> None:
@@ -643,6 +706,29 @@ def resolve_verified_user_context(
 
     if session_token is not None and str(session_token).strip():
         return verify_session_token(str(session_token))
+
+    mode = (settings.VERIFY_TOKEN_MODE or "auto").lower()
+    is_remote = mode == "remote" or (mode == "auto" and bool(settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL))
+    if is_remote:
+        raise AuthVerificationError(
+            "A verified Bearer session token (via MCP _meta or Authorization header) is required.",
+            code="UNAUTHORIZED",
+        )
+
+    return normalize_user_context(user_context)
+
+
+async def resolve_verified_user_context_async(
+    user_context: Optional[Any] = None,
+    session_token: Optional[str] = None,
+) -> dict[str, Any]:
+    """Async resolution & verification of caller context from session_token or user_context."""
+    cached_ctx = _REQUEST_VERIFIED_CTX.get()
+    if cached_ctx is not None:
+        return cached_ctx
+
+    if session_token is not None and str(session_token).strip():
+        return await verify_session_token_async(str(session_token))
 
     mode = (settings.VERIFY_TOKEN_MODE or "auto").lower()
     is_remote = mode == "remote" or (mode == "auto" and bool(settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL))

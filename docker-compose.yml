@@ -1,4 +1,4 @@
-# Runs mcp-server connected to the support_ai-backend Docker stack.
+# Runs mcp-server connected to support_ai-backend via REST APIs.
 # Start support_ai-backend first: `cd ../support_ai-backend && docker compose up -d`
 
 services:
@@ -12,18 +12,11 @@ services:
     restart: unless-stopped
     environment:
       - MCP_SERVER_NAME=Multi-Tenant Support AI
-      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/support_ai_db
-      - PGHOST=postgres
-      - PGPORT=5432
-      - PGDATABASE=support_ai_db
-      - PGUSER=postgres
-      - PGPASSWORD=postgres
-      - PGSCHEMA=public
-      - PGSSLMODE=prefer
       - BACKEND_URL=http://backend:8000
+      - BACKEND_TIMEOUT=10.0
       - VERIFY_TOKEN_MODE=remote
+      - VERIFY_TOKEN_TIMEOUT=5.0
       - REQUIRE_AUTH_CONTEXT=true
-      - USE_MOCK_FALLBACK=false
       - JWT_SECRET_KEY=dev-secret-key-change-in-production-min-32-chars
       - JWT_ALGORITHM=HS256
       - JWT_ISSUER=support-ai-backend

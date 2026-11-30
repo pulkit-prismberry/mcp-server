@@ -1,4 +1,4 @@
-"""Unit tests for MCP-2.1 Step 1: /verify-token client & strict session token verification."""
+"""Unit tests for MCP-2.1: /api/v1/auth/me verification, strict enforcement, and Context injection."""
 import os
 from types import SimpleNamespace
 import unittest
@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 import httpx
 
 from data.mock_identities import ALICE_CONTEXT, CHARLIE_CONTEXT
+from services.backend_client import BackendHttpClient
+from tests.mock_backend import CHARLIE_TICKET_ID, build_mock_transport
 from tools.tickets import (
     add_internal_note,
     create_ticket,
@@ -75,7 +77,7 @@ class TestMCP21VerifyTokenStep1(unittest.TestCase):
         }
         mock_get.return_value = mock_resp
 
-        ctx = verify_token_via_backend("sample_token", verify_url="http://backend.local/auth/me")
+        ctx = verify_token_via_backend("sample_token", verify_url="http://backend.local/api/v1/auth/me")
         self.assertEqual(ctx["user_id"], CHARLIE_CONTEXT["user_id"])
         self.assertEqual(ctx["org_id"], CHARLIE_CONTEXT["org_id"])
         self.assertEqual(ctx["role"], "End_Customer")
@@ -90,7 +92,7 @@ class TestMCP21VerifyTokenStep1(unittest.TestCase):
         mock_get.return_value = mock_resp
 
         with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("revoked_token", verify_url="http://backend.local/auth/me")
+            verify_token_via_backend("revoked_token", verify_url="http://backend.local/api/v1/auth/me")
         self.assertEqual(err.exception.code, "UNAUTHORIZED")
         self.assertIn("disabled", err.exception.message.lower())
 
@@ -98,11 +100,11 @@ class TestMCP21VerifyTokenStep1(unittest.TestCase):
     def test_verify_token_via_backend_missing_claims_rejected(self, mock_get):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"id": "u1"}  # missing org_id and role
+        mock_resp.json.return_value = {"id": "u1"}
         mock_get.return_value = mock_resp
 
         with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("incomplete_token", verify_url="http://backend.local/auth/me")
+            verify_token_via_backend("incomplete_token", verify_url="http://backend.local/api/v1/auth/me")
         self.assertEqual(err.exception.code, "UNAUTHORIZED")
 
     @patch("utils.auth.httpx.get")
@@ -110,74 +112,89 @@ class TestMCP21VerifyTokenStep1(unittest.TestCase):
         mock_get.side_effect = httpx.ConnectError("Connection refused")
 
         with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("any_token", verify_url="http://backend.local/auth/me")
+            verify_token_via_backend("any_token", verify_url="http://backend.local/api/v1/auth/me")
         self.assertEqual(err.exception.code, "SERVICE_UNAVAILABLE")
 
 
-class TestMCP21ToolEnforcementStep2(unittest.TestCase):
+class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
     """Tests for Step 2: Every canonical MCP tool requires verified session context."""
 
-    def test_all_6_tools_reject_missing_auth_with_401(self):
+    def setUp(self) -> None:
+        transport, self.backend_state = build_mock_transport()
+        BackendHttpClient.set_transport(transport)
+
+    def tearDown(self) -> None:
+        BackendHttpClient.set_transport(None)
+
+    async def test_all_6_tools_reject_missing_auth_with_401(self):
         calls = [
-            get_ticket_details(101),
-            search_tickets(query="renewal"),
-            create_ticket(title="No Auth Ticket", description="Should fail with 401."),
-            update_ticket_status(101, "in_progress"),
-            add_internal_note(101, "No auth note"),
-            issue_refund("inv_org_a_001", "10.00", "No auth refund", "idemp_no_auth"),
+            await get_ticket_details(CHARLIE_TICKET_ID),
+            await search_tickets(query="renewal"),
+            await create_ticket(title="No Auth Ticket", description="Should fail with 401."),
+            await update_ticket_status(CHARLIE_TICKET_ID, "in_progress"),
+            await add_internal_note(CHARLIE_TICKET_ID, "No auth note"),
+            await issue_refund("3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f", "10.00", "No auth refund", "idemp_no_auth"),
         ]
         for res in calls:
             self.assertFalse(res["success"])
             self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
 
-    def test_invalid_session_token_never_falls_back_to_bob(self):
-        res1 = get_ticket_details(101, session_token="invalid.jwt.token")
+    async def test_invalid_session_token_never_falls_back_to_bob(self):
+        res1 = await get_ticket_details(CHARLIE_TICKET_ID, session_token="invalid.jwt.token")
         self.assertFalse(res1["success"])
         self.assertEqual(res1["error"]["code"], "UNAUTHORIZED")
 
-        res2 = get_ticket_details(101, user_context="Bearer invalid.jwt.token")
+        res2 = await get_ticket_details(CHARLIE_TICKET_ID, user_context="Bearer invalid.jwt.token")
         self.assertFalse(res2["success"])
         self.assertEqual(res2["error"]["code"], "UNAUTHORIZED")
 
-    def test_incomplete_user_context_dict_rejected_with_401(self):
-        res = get_ticket_details(101, user_context={"user_id": "u1"})  # missing org_id and role
+    async def test_incomplete_user_context_dict_rejected_with_401(self):
+        res = await get_ticket_details(CHARLIE_TICKET_ID, user_context={"user_id": "u1"})
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
 
-    def test_valid_session_token_local_jwt_succeeds(self):
+    async def test_valid_session_token_local_jwt_succeeds(self):
         token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        res = get_ticket_details(101, session_token=f"Bearer {token}")
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, session_token=f"Bearer {token}")
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
-    @patch("utils.auth.verify_token_via_backend")
-    def test_tool_invocation_uses_remote_verify_token_when_configured(self, mock_remote):
-        mock_remote.return_value = {
-            "id": CHARLIE_CONTEXT["user_id"],
-            "user_id": CHARLIE_CONTEXT["user_id"],
-            "customer_id": CHARLIE_CONTEXT["customer_id"],
-            "org_id": CHARLIE_CONTEXT["org_id"],
-            "role": "End_Customer",
-            "permissions": ["ticket.read:own"],
-            "authorized_kb_tiers": ["public"],
-            "is_active": True,
-        }
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="remote", AUTH_ME_URL="", AUTH_VERIFY_URL="")):
-            res = get_ticket_details(101, session_token="opaque_agent_session_token")
+    async def test_tool_invocation_uses_remote_verify_token_when_configured(self):
+        self.backend_state.opaque_tokens["opaque_agent_session_token"] = dict(CHARLIE_CONTEXT)
+        with patch("utils.auth.settings", MagicMock(
+            VERIFY_TOKEN_MODE="remote",
+            BACKEND_URL="http://backend.local",
+            AUTH_ME_URL="",
+            AUTH_VERIFY_URL="",
+            VERIFY_TOKEN_TIMEOUT=5.0,
+            REQUIRE_AUTH_CONTEXT=True,
+        )):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, session_token="opaque_agent_session_token")
         self.assertTrue(res["success"])
-        mock_remote.assert_called_once_with("opaque_agent_session_token")
+        self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+        paths = [req.url.path for req in self.backend_state.requests]
+        self.assertIn("/api/v1/auth/me", paths)
+        self.assertIn(f"/api/v1/tickets/{CHARLIE_TICKET_ID}", paths)
 
-    def test_remote_mode_rejects_user_context_alias_without_token(self):
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="remote", AUTH_ME_URL="", AUTH_VERIFY_URL="")):
-            res = get_ticket_details(101, user_context="alice")
+    async def test_remote_mode_rejects_user_context_alias_without_token(self):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="remote", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, user_context="alice")
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
 
 
-class TestMCP21ContextInjectionStep3(unittest.TestCase):
+class TestMCP21ContextInjectionStep3(unittest.IsolatedAsyncioTestCase):
     """Tests for Step 3: Agent session token injection via FastMCP Context / headers / env."""
 
-    def test_extract_token_from_mcp_meta_dict(self):
+    def setUp(self) -> None:
+        transport, _ = build_mock_transport()
+        BackendHttpClient.set_transport(transport)
+
+    def tearDown(self) -> None:
+        BackendHttpClient.set_transport(None)
+
+    async def test_extract_token_from_mcp_meta_dict(self):
         token = generate_jwt(CHARLIE_CONTEXT, lean=True)
         mock_ctx = SimpleNamespace(
             request_context=SimpleNamespace(
@@ -188,7 +205,7 @@ class TestMCP21ContextInjectionStep3(unittest.TestCase):
         extracted = extract_token_from_mcp_context(mock_ctx)
         self.assertEqual(extracted, f"Bearer {token}")
 
-        res = get_ticket_details(101, ctx=mock_ctx)
+        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=mock_ctx)
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
@@ -212,7 +229,7 @@ class TestMCP21ContextInjectionStep3(unittest.TestCase):
         from config import settings
         from utils.auth import verify_and_consume_approval_token
 
-        invoice_id = "769a2504-7c6c-5950-88f9-6382cfeafd12"
+        invoice_id = "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"
         amount = "250.00"
         org_id = ALICE_CONTEXT["org_id"]
         approver_id = ALICE_CONTEXT["user_id"]
@@ -230,7 +247,6 @@ class TestMCP21ContextInjectionStep3(unittest.TestCase):
         self.assertTrue(ok, err)
         self.assertIsNone(err)
 
-        # Replay must be rejected
         ok2, err2 = verify_and_consume_approval_token(token, invoice_id, 250.00, org_id)
         self.assertFalse(ok2)
         self.assertIn("consumed", (err2 or "").lower())
