@@ -2,13 +2,13 @@
 from typing import Annotated, Any, Optional, Union
 from mcp.server.fastmcp import Context
 from pydantic import Field
-
+ 
 from services.ticket_service import TicketService
 from utils.auth import extract_token_from_mcp_context
 from utils.rbac import require_permissions
 from utils.responses import error_response
-
-
+ 
+ 
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def get_ticket_details(
     ticket_id: Annotated[Union[str, int], Field(description="Ticket unique identifier (UUID).")],
@@ -22,12 +22,12 @@ async def get_ticket_details(
                 return error_response("VALIDATION_ERROR", "Ticket ID must be greater than zero.")
         except (ValueError, TypeError):
             pass
-
+ 
         return await TicketService.get_ticket(ticket_id)
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve ticket: {exc}")
-
-
+ 
+ 
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def search_tickets(
     query: Annotated[Optional[str], Field(default=None, description="Search term matched against title and description.")] = None,
@@ -50,8 +50,8 @@ async def search_tickets(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
-
-
+ 
+ 
 @require_permissions("ticket.write:org", "ticket.write:own")
 async def create_ticket(
     title: Annotated[Optional[str], Field(default=None, description="Ticket title / headline.")] = None,
@@ -70,7 +70,7 @@ async def create_ticket(
         ticket_title = (title or subject or "").strip()
         if len(ticket_title) < 3:
             return error_response("VALIDATION_ERROR", "Ticket title must be at least 3 characters.")
-
+ 
         return await TicketService.create_ticket(
             title=ticket_title,
             description=description,
@@ -82,8 +82,8 @@ async def create_ticket(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to create ticket: {exc}")
-
-
+ 
+ 
 @require_permissions("ticket.status:update", "ticket.read:own", "ticket.write:own")
 async def update_ticket_status(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
@@ -100,8 +100,8 @@ async def update_ticket_status(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to update ticket status: {exc}")
-
-
+ 
+ 
 @require_permissions(
     "ticket.note:write",
     message="Only staff with 'ticket.note:write' permission can add internal notes.",
@@ -119,8 +119,8 @@ async def add_internal_note(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to add internal note: {exc}")
-
-
+ 
+ 
 @require_permissions(
     "refund.issue",
     message="Only users with 'refund.issue' permission can execute refunds.",
@@ -144,23 +144,23 @@ async def issue_refund(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to execute refund: {exc}")
-
-
+ 
+ 
 async def check_health() -> dict[str, Any]:
     """Service Health Probe reporting Backend REST connectivity."""
     return await TicketService.check_health()
-
-
+ 
+ 
 def check_liveness() -> dict[str, Any]:
     """Liveness probe returning {'status': 'alive'}."""
     return TicketService.check_liveness()
-
-
+ 
+ 
 async def check_readiness() -> dict[str, Any]:
     """Readiness probe verifying Backend `/health/ready`."""
     return await TicketService.check_readiness()
-
-
+ 
+ 
 def register_ticket_tools(mcp: Any) -> None:
     """Register all Contract v3.0 Locked canonical tools with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
@@ -172,3 +172,4 @@ def register_ticket_tools(mcp: Any) -> None:
     mcp.tool()(check_health)
     mcp.tool()(check_liveness)
     mcp.tool()(check_readiness)
+ 
