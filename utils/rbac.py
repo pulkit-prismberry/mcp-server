@@ -52,7 +52,7 @@ def _prepare_request(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> tuple[Optional[Any], Optional[str]]:
-    """Strip LLM-injected identity kwargs and extract verified auth inputs."""
+    """Strip LLM-injected identity kwargs and extract verified auth inputs from Context."""
     stripped_keys = [k for k in UNTRUSTED_LLM_IDENTITY_FIELDS if k in kwargs]
     if stripped_keys:
         logger.warning(
@@ -67,21 +67,11 @@ def _prepare_request(
     bound.apply_defaults()
     arguments = bound.arguments
 
-    session_token = arguments.get("session_token")
     ctx = arguments.get("ctx")
-    effective_token = session_token or extract_token_from_mcp_context(ctx)
+    effective_token = extract_token_from_mcp_context(ctx)
 
-    # Ignore any LLM-supplied user_context when a verified session token is present.
-    user_context = None if effective_token else arguments.get("user_context")
-    if effective_token and arguments.get("user_context") is not None:
-        logger.warning(
-            "Prompt-injection hardening: ignored untrusted 'user_context' because a verified session token is present in '%s'.",
-            func_name,
-        )
-        if "user_context" in kwargs:
-            kwargs["user_context"] = None
-
-    return user_context, effective_token
+    # Caller-supplied user_context is never trusted; authentication is driven solely by verified token
+    return None, effective_token
 
 
 def _resolve_forward_token(verified_ctx: dict[str, Any], effective_token: Optional[str]) -> Optional[str]:
@@ -91,7 +81,7 @@ def _resolve_forward_token(verified_ctx: dict[str, Any], effective_token: Option
         return normalized
     if verified_ctx.get("user_id"):
         return generate_jwt(verified_ctx, lean=True)
-    return None
+    return Nonec
 
 
 def require_permissions(

@@ -21,7 +21,9 @@ _REQUEST_BEARER_TOKEN: ContextVar[Optional[str]] = ContextVar(
     default=None,
 )
 
-UNTRUSTED_LLM_IDENTITY_FIELDS: frozenset[str] = frozenset({"org_id", "user_id", "tenant_id"})
+UNTRUSTED_LLM_IDENTITY_FIELDS: frozenset[str] = frozenset(
+    {"org_id", "user_id", "tenant_id", "user_context", "session_token"}
+)
 
 
 def strip_untrusted_identity_fields(payload: dict[str, Any]) -> dict[str, Any]:
@@ -742,23 +744,30 @@ async def resolve_verified_user_context_async(
 
 
 def extract_token_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
-    """Extract an agent-injected Bearer / session token from FastMCP Context or env (MCP-2.1 Step 3).
+    """Extract an agent-injected Bearer / session token from FastMCP Context _meta or HTTP headers.
 
     Checks in priority order:
     1. MCP request `_meta` (`authorization`, `Authorization`, `session_token`, `access_token`, `token`).
     2. HTTP request headers when running over StreamableHTTP / SSE (`Authorization`, `x-session-token`).
-    3. `MCP_SESSION_TOKEN` environment variable for per-session stdio subprocesses.
+
+    Security invariant: Process-wide environment variables are NEVER used for request authentication.
     """
     token_keys = ("authorization", "Authorization", "session_token", "access_token", "token")
 
     if ctx is not None:
         try:
-            req_ctx = ctx.request_context
+            req_ctx = getattr(ctx, "request_context", None)
         except Exception:
             req_ctx = None
 
+        if req_ctx is None:
+            if hasattr(ctx, "meta"):
+                req_ctx = ctx
+            elif isinstance(ctx, dict):
+                req_ctx = ctx.get("request_context") or ctx
+
         if req_ctx is not None:
-            meta = getattr(req_ctx, "meta", None)
+            meta = getattr(req_ctx, "meta", None) if not isinstance(req_ctx, dict) else req_ctx.get("meta")
             if meta is not None:
                 for key in token_keys:
                     val = meta.get(key) if isinstance(meta, dict) else getattr(meta, key, None)
@@ -772,13 +781,43 @@ def extract_token_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
                         if isinstance(val, str) and val.strip():
                             return val.strip()
 
-            http_req = getattr(req_ctx, "request", None)
-            headers = getattr(http_req, "headers", None) if http_req is not None else None
+            http_req = (
+                getattr(req_ctx, "request", None)
+                if not isinstance(req_ctx, dict)
+                else req_ctx.get("request")
+            )
+            headers = None
+            if http_req is not None:
+                headers = (
+                    getattr(http_req, "headers", None)
+                    if not isinstance(http_req, dict)
+                    else http_req.get("headers")
+                )
             if headers is not None:
                 for hdr in ("authorization", "Authorization", "x-session-token"):
-                    val = headers.get(hdr)
+                    val = headers.get(hdr) if isinstance(headers, dict) else getattr(headers, hdr, None)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
 
-    env_token = os.getenv("MCP_SESSION_TOKEN", "").strip()
-    return env_token or None
+    return None
+
+
+def make_auth_context(
+    token: Optional[str] = None,
+    *,
+    meta: Optional[dict[str, Any]] = None,
+) -> Any:
+    """Create a mock Context-like object for testing and programmatic invocation with metadata."""
+    from types import SimpleNamespace
+
+    auth_meta = dict(meta) if meta else {}
+    if token and "authorization" not in auth_meta and "Authorization" not in auth_meta:
+        normalized = normalize_bearer_token(token)
+        auth_meta["authorization"] = f"Bearer {normalized}" if normalized else token
+
+    return SimpleNamespace(
+        request_context=SimpleNamespace(
+            meta=auth_meta,
+            request=None,
+        )
+    )

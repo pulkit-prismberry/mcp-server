@@ -12,14 +12,6 @@ from utils.responses import error_response
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def get_ticket_details(
     ticket_id: Annotated[Union[str, int], Field(description="Ticket unique identifier (UUID).")],
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Retrieve complete ticket details via Backend GET /api/v1/tickets/{ticket_id}."""
@@ -31,8 +23,7 @@ async def get_ticket_details(
         except (ValueError, TypeError):
             pass
 
-        effective_token = session_token or extract_token_from_mcp_context(ctx)
-        return await TicketService.get_ticket(ticket_id, user_context, session_token=effective_token)
+        return await TicketService.get_ticket(ticket_id)
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve ticket: {exc}")
 
@@ -45,14 +36,6 @@ async def search_tickets(
     category: Annotated[Optional[str], Field(default=None, description="Optional category filter.")] = None,
     limit: Annotated[Optional[int], Field(default=10, ge=1, le=50, description="Max results to return (default: 10).")] = 10,
     offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Search tickets within caller scope via Backend GET /api/v1/tickets."""
@@ -64,8 +47,6 @@ async def search_tickets(
             category=category,
             limit=limit or 10,
             offset=offset or 0,
-            user_context=user_context,
-            session_token=session_token or extract_token_from_mcp_context(ctx),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
@@ -82,14 +63,6 @@ async def create_ticket(
     channel: Annotated[Optional[str], Field(default="web", description="Intake channel: 'web', 'chat', 'email', 'phone'.")] = "web",
     product_name: Annotated[Optional[str], Field(default=None, description="Optional product name context.")] = None,
     invoice_id: Annotated[Optional[str], Field(default=None, description="Deprecated compatibility field.")] = None,
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Create a new support ticket via Backend POST /api/v1/tickets."""
@@ -106,8 +79,6 @@ async def create_ticket(
             customer_id=customer_id,
             channel=channel or "web",
             product_name=product_name,
-            user_context=user_context,
-            session_token=session_token or extract_token_from_mcp_context(ctx),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to create ticket: {exc}")
@@ -118,14 +89,6 @@ async def update_ticket_status(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     status: Annotated[str, Field(description="New status ('open', 'in_progress', 'resolved', 'closed').")],
     reason: Annotated[Optional[str], Field(default=None, description="Optional resolution/transition explanation.")] = None,
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Update ticket status via Backend PATCH /api/v1/tickets/{ticket_id}/status."""
@@ -134,8 +97,6 @@ async def update_ticket_status(
             ticket_id=ticket_id,
             status=status,
             reason=reason,
-            user_context=user_context,
-            session_token=session_token or extract_token_from_mcp_context(ctx),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to update ticket status: {exc}")
@@ -148,14 +109,6 @@ async def update_ticket_status(
 async def add_internal_note(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     note: Annotated[str, Field(min_length=1, max_length=10000, description="Internal staff-only note text.")],
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Add a staff-only internal note via Backend POST /api/v1/tickets/{ticket_id}/notes."""
@@ -163,8 +116,6 @@ async def add_internal_note(
         return await TicketService.add_internal_note(
             ticket_id=ticket_id,
             note=note,
-            user_context=user_context,
-            session_token=session_token or extract_token_from_mcp_context(ctx),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to add internal note: {exc}")
@@ -180,14 +131,6 @@ async def issue_refund(
     reason: Annotated[str, Field(min_length=3, description="Business justification for refund.")],
     idempotency_key: Annotated[str, Field(min_length=8, description="Globally unique idempotency key.")],
     approval_token: Annotated[Optional[str], Field(default=None, description="Admin approval token (required if amount > 100.00).")] = None,
-    user_context: Annotated[
-        Optional[Union[dict[str, Any], str]],
-        Field(default=None, description="Local test caller context (ignored in remote mode or when session token is present).")
-    ] = None,
-    session_token: Annotated[
-        Optional[str],
-        Field(default=None, description="Verified session bearer token forwarded to Backend.")
-    ] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Execute refund via Backend POST /api/v1/invoices/{invoice_id}/refund."""
@@ -198,8 +141,6 @@ async def issue_refund(
             reason=reason,
             idempotency_key=idempotency_key,
             approval_token=approval_token,
-            user_context=user_context,
-            session_token=session_token or extract_token_from_mcp_context(ctx),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to execute refund: {exc}")

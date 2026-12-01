@@ -20,6 +20,7 @@ from utils.auth import (
     AuthVerificationError,
     extract_token_from_mcp_context,
     generate_jwt,
+    make_auth_context,
     verify_session_token,
     verify_token_via_backend,
 )
@@ -140,11 +141,11 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
 
     async def test_invalid_session_token_never_falls_back_to_bob(self):
-        res1 = await get_ticket_details(CHARLIE_TICKET_ID, session_token="invalid.jwt.token")
+        res1 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("invalid.jwt.token"))
         self.assertFalse(res1["success"])
         self.assertEqual(res1["error"]["code"], "UNAUTHORIZED")
 
-        res2 = await get_ticket_details(CHARLIE_TICKET_ID, user_context="Bearer invalid.jwt.token")
+        res2 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("invalid.jwt.token"))
         self.assertFalse(res2["success"])
         self.assertEqual(res2["error"]["code"], "UNAUTHORIZED")
 
@@ -156,7 +157,7 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
     async def test_valid_session_token_local_jwt_succeeds(self):
         token = generate_jwt(CHARLIE_CONTEXT, lean=True)
         with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
-            res = await get_ticket_details(CHARLIE_TICKET_ID, session_token=f"Bearer {token}")
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context(token))
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
@@ -170,7 +171,7 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
             VERIFY_TOKEN_TIMEOUT=5.0,
             REQUIRE_AUTH_CONTEXT=True,
         )):
-            res = await get_ticket_details(CHARLIE_TICKET_ID, session_token="opaque_agent_session_token")
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("opaque_agent_session_token"))
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
         paths = [req.url.path for req in self.backend_state.requests]
@@ -220,7 +221,7 @@ class TestMCP21ContextInjectionStep3(unittest.IsolatedAsyncioTestCase):
 
     def test_extract_token_from_env_var(self):
         with patch.dict(os.environ, {"MCP_SESSION_TOKEN": "Bearer env_sess_tok"}):
-            self.assertEqual(extract_token_from_mcp_context(None), "Bearer env_sess_tok")
+            self.assertIsNone(extract_token_from_mcp_context(None))
 
     def test_backend_3part_approval_token_verification_and_replay(self):
         import hashlib

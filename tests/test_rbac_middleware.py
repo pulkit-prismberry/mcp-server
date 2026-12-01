@@ -14,7 +14,7 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from utils.auth import generate_jwt, strip_untrusted_identity_fields
+from utils.auth import generate_jwt, make_auth_context, strip_untrusted_identity_fields
 
 
 class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
@@ -43,7 +43,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
                 amount="50.00",
                 reason="Unauthorized refund attempt",
                 idempotency_key="idemp-rbac-block-1",
-                session_token=tok,
+                ctx=make_auth_context(tok),
             )
             self.assertFalse(res["success"])
             self.assertEqual(res["error"]["code"], "FORBIDDEN")
@@ -60,7 +60,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         res = await add_internal_note(
             ticket_id=CHARLIE_TICKET_ID,
             note="Customer attempting private whisper",
-            session_token=charlie_tok,
+            ctx=make_auth_context(charlie_tok),
         )
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
@@ -73,14 +73,17 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(business_calls, [])
 
     async def test_all_ticket_tools_block_zero_permission_user_before_backend_http(self):
+        no_perms_tok = generate_jwt(self.NO_PERMS_USER, lean=False)
+        ctx = make_auth_context(no_perms_tok)
+
         with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
             calls = [
-                ("get_ticket_details", await get_ticket_details(CHARLIE_TICKET_ID, user_context=self.NO_PERMS_USER)),
-                ("search_tickets", await search_tickets(query="billing", user_context=self.NO_PERMS_USER)),
-                ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before Backend", user_context=self.NO_PERMS_USER)),
-                ("update_ticket_status", await update_ticket_status(CHARLIE_TICKET_ID, "closed", user_context=self.NO_PERMS_USER)),
-                ("add_internal_note", await add_internal_note(CHARLIE_TICKET_ID, "note", user_context=self.NO_PERMS_USER)),
-                ("issue_refund", await issue_refund(CHARLIE_INVOICE_ID, "10.00", "reason", "idemp-1234", user_context=self.NO_PERMS_USER)),
+                ("get_ticket_details", await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)),
+                ("search_tickets", await search_tickets(query="billing", ctx=ctx)),
+                ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before Backend", ctx=ctx)),
+                ("update_ticket_status", await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=ctx)),
+                ("add_internal_note", await add_internal_note(CHARLIE_TICKET_ID, "note", ctx=ctx)),
+                ("issue_refund", await issue_refund(CHARLIE_INVOICE_ID, "10.00", "reason", "idemp-1234", ctx=ctx)),
             ]
         for tool_name, res in calls:
             self.assertFalse(res["success"], f"{tool_name} should fail")
@@ -109,6 +112,10 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
             if t.name in expected - {"check_health", "check_liveness", "check_readiness"}:
                 props = (t.inputSchema or {}).get("properties", {})
                 self.assertNotIn("ctx", props, f"FastMCP Context 'ctx' leaked into {t.name} schema")
+                self.assertNotIn("session_token", props, f"'session_token' leaked into {t.name} schema")
+                self.assertNotIn("user_context", props, f"'user_context' leaked into {t.name} schema")
+                self.assertNotIn("auth_token", props, f"'auth_token' leaked into {t.name} schema")
+                self.assertNotIn("authorization", props, f"'authorization' leaked into {t.name} schema")
 
 
 class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
@@ -127,6 +134,8 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
             "org_id": DAVE_CONTEXT["org_id"],
             "user_id": ALICE_CONTEXT["user_id"],
             "tenant_id": "evil-tenant",
+            "user_context": {"role": "Org_Admin"},
+            "session_token": "evil-token",
         })
         self.assertEqual(cleaned, {"title": "Help"})
 
@@ -134,7 +143,7 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
         charlie_jwt = generate_jwt(CHARLIE_CONTEXT, lean=True)
         res_own = await get_ticket_details(
             CHARLIE_TICKET_ID,
-            session_token=f"Bearer {charlie_jwt}",
+            ctx=make_auth_context(charlie_jwt),
             org_id=DAVE_CONTEXT["org_id"],
             user_id=ALICE_CONTEXT["user_id"],
             tenant_id=DAVE_CONTEXT["org_id"],
@@ -145,7 +154,7 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
 
         res_cross = await get_ticket_details(
             DAVE_TICKET_ID,
-            session_token=f"Bearer {charlie_jwt}",
+            ctx=make_auth_context(charlie_jwt),
             org_id=DAVE_CONTEXT["org_id"],
             user_id=DAVE_CONTEXT["user_id"],
         )
@@ -154,11 +163,13 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
 
     async def test_ignores_prompt_injected_user_context_when_session_token_present(self):
         charlie_jwt = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        alice_jwt = generate_jwt(ALICE_CONTEXT, lean=True)
         res = await add_internal_note(
             CHARLIE_TICKET_ID,
             "Prompt injected escalation attempt",
             user_context=ALICE_CONTEXT,
-            session_token=f"Bearer {charlie_jwt}",
+            session_token=f"Bearer {alice_jwt}",
+            ctx=make_auth_context(charlie_jwt),
         )
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "FORBIDDEN")

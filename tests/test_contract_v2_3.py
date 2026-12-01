@@ -29,6 +29,7 @@ from utils.auth import (
     decode_raw_jwt_claims,
     generate_approval_token,
     generate_jwt,
+    make_auth_context,
     update_live_user_role,
     verify_jwt,
 )
@@ -103,28 +104,31 @@ class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self.dave_ctx = make_auth_context(self.dave_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_charlie_views_own_ticket(self):
-        res = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.charlie_tok)
+        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
         self.assertTrue(res.get("success"))
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
     async def test_charlie_cannot_view_other_ticket(self):
-        res = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.charlie_tok)
+        res = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=self.charlie_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_dave_cannot_view_org_a_ticket(self):
-        res = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.dave_tok)
+        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.dave_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_bob_views_any_org_a_ticket(self):
-        res1 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.bob_tok)
-        res2 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.bob_tok)
+        res1 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.bob_ctx)
+        res2 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(res1.get("success"))
         self.assertTrue(res2.get("success"))
 
@@ -135,17 +139,19 @@ class TestContractV23Tool2SearchTickets(unittest.IsolatedAsyncioTestCase):
         BackendHttpClient.set_transport(transport)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_substring_search_matching(self):
-        res = await search_tickets(query="renewal", session_token=self.bob_tok)
+        res = await search_tickets(query="renewal", ctx=self.bob_ctx)
         self.assertTrue(res.get("success"))
         self.assertGreaterEqual(len(res["data"]), 1)
 
     async def test_charlie_searches_strictly_own_tickets(self):
-        res = await search_tickets(query="authentication", session_token=self.charlie_tok)
+        res = await search_tickets(query="authentication", ctx=self.charlie_ctx)
         self.assertTrue(res.get("success"))
         self.assertEqual(len(res["data"]), 0)
 
@@ -156,6 +162,8 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
         BackendHttpClient.set_transport(transport)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
@@ -166,7 +174,7 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
             description="App crashes on checkout screen.",
             category="technical",
             customer_id="malicious_spoofed_id",
-            session_token=self.charlie_tok,
+            ctx=self.charlie_ctx,
         )
         self.assertTrue(res.get("success"))
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
@@ -178,7 +186,7 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
             description="Created by Bob on behalf of Charlie.",
             category="billing",
             customer_id=CHARLIE_CONTEXT["customer_id"],
-            session_token=self.bob_tok,
+            ctx=self.bob_ctx,
         )
         self.assertTrue(res.get("success"))
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
@@ -189,7 +197,7 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
             description="Attempt to assign Org B customer.",
             category="billing",
             customer_id=ORG_B_CUSTOMER_ID,
-            session_token=self.bob_tok,
+            ctx=self.bob_ctx,
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
@@ -201,33 +209,35 @@ class TestContractV23Tool4UpdateTicketStatus(unittest.IsolatedAsyncioTestCase):
         BackendHttpClient.set_transport(transport)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_staff_follows_valid_lifecycle(self):
-        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", session_token=self.bob_tok)
+        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.bob_ctx)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "in_progress")
 
-        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "resolved", session_token=self.bob_tok)
+        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "resolved", ctx=self.bob_ctx)
         self.assertTrue(res2.get("success"))
         self.assertEqual(res2["data"]["status"], "resolved")
 
     async def test_invalid_lifecycle_transition_returns_conflict(self):
-        res = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", session_token=self.bob_tok)
+        res = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", ctx=self.bob_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "CONFLICT")
 
     async def test_customer_can_only_close_resolved_ticket(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "resolved"
-        res = await update_ticket_status(CHARLIE_TICKET_ID, "closed", session_token=self.charlie_tok)
+        res = await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=self.charlie_ctx)
         self.assertTrue(res.get("success"))
         self.assertEqual(res["data"]["status"], "closed")
 
     async def test_customer_cannot_move_closed_ticket(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "closed"
-        res = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", session_token=self.charlie_tok)
+        res = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.charlie_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
 
@@ -238,17 +248,19 @@ class TestContractV23Tool5AddInternalNote(unittest.IsolatedAsyncioTestCase):
         BackendHttpClient.set_transport(transport)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_customer_forbidden(self):
-        res = await add_internal_note(CHARLIE_TICKET_ID, "Customer note attempt", session_token=self.charlie_tok)
+        res = await add_internal_note(CHARLIE_TICKET_ID, "Customer note attempt", ctx=self.charlie_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
 
     async def test_staff_note_output_shape(self):
-        res = await add_internal_note(CHARLIE_TICKET_ID, "Staff investigation note.", session_token=self.bob_tok)
+        res = await add_internal_note(CHARLIE_TICKET_ID, "Staff investigation note.", ctx=self.bob_ctx)
         self.assertTrue(res.get("success"))
         data = res["data"]
         self.assertIn("id", data)
@@ -265,6 +277,8 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
         BackendHttpClient.set_transport(transport)
         self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
+        self.alice_ctx = make_auth_context(self.alice_tok)
+        self.bob_ctx = make_auth_context(self.bob_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
@@ -275,7 +289,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             amount="50.00",
             reason="Customer request",
             idempotency_key="idemp_bob_refund",
-            session_token=self.bob_tok,
+            ctx=self.bob_ctx,
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
@@ -287,7 +301,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             reason="Overcharge on subscription",
             idempotency_key="idemp_alice_no_tok",
             approval_token=None,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
@@ -303,7 +317,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             reason="Customer overcharge",
             idempotency_key="idemp_single_use_first",
             approval_token=token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "partially_refunded")
@@ -315,7 +329,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             reason="Attempting reuse of consumed token",
             idempotency_key="idemp_single_use_second",
             approval_token=token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
@@ -334,7 +348,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             reason="Too large",
             idempotency_key="idemp_too_large",
             approval_token=token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "CONFLICT")

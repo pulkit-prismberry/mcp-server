@@ -32,6 +32,7 @@ from utils.auth import (
     generate_approval_hmac,
     generate_jwt,
     has_permission,
+    make_auth_context,
     resolve_auth_me,
     update_live_user_role,
     verify_jwt,
@@ -168,32 +169,36 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
+        self.alice_ctx = make_auth_context(self.alice_tok)
+        self.bob_ctx = make_auth_context(self.bob_tok)
+        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self.dave_ctx = make_auth_context(self.dave_tok)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_tool1_get_ticket_details(self):
-        res1 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.charlie_tok)
+        res1 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
-        res2 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.charlie_tok)
+        res2 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=self.charlie_ctx)
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "NOT_FOUND")
 
-        res3 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.dave_tok)
+        res3 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.dave_ctx)
         self.assertFalse(res3.get("success"))
         self.assertEqual(res3["error"]["code"], "NOT_FOUND")
 
-        res4 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, session_token=self.bob_tok)
+        res4 = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(res4.get("success"))
 
     async def test_tool2_search_tickets(self):
-        res1 = await search_tickets(query="renewal", category="billing", session_token=self.bob_tok)
+        res1 = await search_tickets(query="renewal", category="billing", ctx=self.bob_ctx)
         self.assertTrue(res1.get("success"))
         self.assertGreaterEqual(len(res1["data"]), 1)
 
-        res2 = await search_tickets(query="authentication", session_token=self.charlie_tok)
+        res2 = await search_tickets(query="authentication", ctx=self.charlie_ctx)
         self.assertTrue(res2.get("success"))
         self.assertEqual(len(res2["data"]), 0)
 
@@ -203,7 +208,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             description="App crashes on checkout screen.",
             category="technical",
             customer_id="spoofed_id",
-            session_token=self.charlie_tok,
+            ctx=self.charlie_ctx,
         )
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
@@ -214,35 +219,35 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             description="Assigning to Org B customer.",
             category="billing",
             customer_id=ORG_B_CUSTOMER_ID,
-            session_token=self.bob_tok,
+            ctx=self.bob_ctx,
         )
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "NOT_FOUND")
 
     async def test_tool4_update_ticket_status(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "resolved"
-        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "closed", session_token=self.charlie_tok)
+        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=self.charlie_ctx)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "closed")
 
-        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", session_token=self.charlie_tok)
+        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.charlie_ctx)
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
 
-        res3 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "closed", session_token=self.charlie_tok)
+        res3 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "closed", ctx=self.charlie_ctx)
         self.assertFalse(res3.get("success"))
         self.assertEqual(res3["error"]["code"], "NOT_FOUND")
 
-        res4 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", session_token=self.bob_tok)
+        res4 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", ctx=self.bob_ctx)
         self.assertFalse(res4.get("success"))
         self.assertEqual(res4["error"]["code"], "CONFLICT")
 
     async def test_tool5_add_internal_note(self):
-        res1 = await add_internal_note(CHARLIE_TICKET_ID, "Customer forbidden note", session_token=self.charlie_tok)
+        res1 = await add_internal_note(CHARLIE_TICKET_ID, "Customer forbidden note", ctx=self.charlie_ctx)
         self.assertFalse(res1.get("success"))
         self.assertEqual(res1["error"]["code"], "FORBIDDEN")
 
-        res2 = await add_internal_note(CHARLIE_TICKET_ID, "Staff investigation note.", session_token=self.bob_tok)
+        res2 = await add_internal_note(CHARLIE_TICKET_ID, "Staff investigation note.", ctx=self.bob_ctx)
         self.assertTrue(res2.get("success"))
         data = res2["data"]
         self.assertIn("id", data)
@@ -257,7 +262,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             amount="50.00",
             reason="Customer request",
             idempotency_key="idemp_bob_refund_v3",
-            session_token=self.bob_tok,
+            ctx=self.bob_ctx,
         )
         self.assertFalse(res1.get("success"))
         self.assertEqual(res1["error"]["code"], "FORBIDDEN")
@@ -268,7 +273,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             reason="Large unapproved refund",
             idempotency_key="idemp_alice_unapproved_v3",
             approval_token=None,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
@@ -285,7 +290,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             reason="Approved refund via HMAC token",
             idempotency_key="idemp_alice_hmac_v3",
             approval_token=hmac_token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertTrue(res3.get("success"))
         self.assertEqual(res3["data"]["status"], "partially_refunded")
@@ -296,7 +301,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             reason="Approved refund via HMAC token",
             idempotency_key="idemp_alice_hmac_v3",
             approval_token=hmac_token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertTrue(res3_cached.get("success"))
         self.assertEqual(res3_cached["data"]["idempotency_key"], "idemp_alice_hmac_v3")
@@ -307,7 +312,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             reason="Attempting reuse of consumed token",
             idempotency_key="idemp_alice_replayed_token_v3",
             approval_token=hmac_token,
-            session_token=self.alice_tok,
+            ctx=self.alice_ctx,
         )
         self.assertFalse(res4.get("success"))
         self.assertEqual(res4["error"]["code"], "FORBIDDEN")

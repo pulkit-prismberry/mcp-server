@@ -11,7 +11,7 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from utils.auth import generate_jwt
+from utils.auth import generate_jwt, make_auth_context
 
 
 class TestGetTicketDetails(unittest.IsolatedAsyncioTestCase):
@@ -19,29 +19,30 @@ class TestGetTicketDetails(unittest.IsolatedAsyncioTestCase):
         transport, _ = build_mock_transport()
         BackendHttpClient.set_transport(transport)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
+        self.ctx = make_auth_context(self.bob_token)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_get_existing_ticket(self):
-        result = await get_ticket_details(CHARLIE_TICKET_ID, session_token=self.bob_token)
+        result = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertIsNone(result["error"])
         self.assertEqual(result["data"]["id"], CHARLIE_TICKET_ID)
 
     async def test_ticket_not_found(self):
-        result = await get_ticket_details("99999999-9999-9999-9999-999999999999", session_token=self.bob_token)
+        result = await get_ticket_details("99999999-9999-9999-9999-999999999999", ctx=self.ctx)
         self.assertFalse(result["success"])
         self.assertIsNone(result["data"])
         self.assertEqual(result["error"]["code"], "NOT_FOUND")
 
     async def test_validation_error_zero(self):
-        result = await get_ticket_details(0, session_token=self.bob_token)
+        result = await get_ticket_details(0, ctx=self.ctx)
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
 
     async def test_validation_error_negative(self):
-        result = await get_ticket_details(-5, session_token=self.bob_token)
+        result = await get_ticket_details(-5, ctx=self.ctx)
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
 
@@ -51,27 +52,28 @@ class TestSearchTickets(unittest.IsolatedAsyncioTestCase):
         transport, _ = build_mock_transport()
         BackendHttpClient.set_transport(transport)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
+        self.ctx = make_auth_context(self.bob_token)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
 
     async def test_search_all_default(self):
-        result = await search_tickets(session_token=self.bob_token)
+        result = await search_tickets(ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertIsInstance(result["data"], list)
 
     async def test_search_by_query_matching(self):
-        result = await search_tickets(query="subscription", session_token=self.bob_token)
+        result = await search_tickets(query="subscription", ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertGreaterEqual(len(result["data"]), 1)
 
     async def test_search_by_query_non_matching(self):
-        result = await search_tickets(query="nonexistent_xyz_phrase", session_token=self.bob_token)
+        result = await search_tickets(query="nonexistent_xyz_phrase", ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertEqual(len(result["data"]), 0)
 
     async def test_search_by_status_and_category(self):
-        result = await search_tickets(status="open", category="billing", session_token=self.bob_token)
+        result = await search_tickets(status="open", category="billing", ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertGreaterEqual(len(result["data"]), 1)
         for ticket in result["data"]:
@@ -84,6 +86,7 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
         transport, self.state = build_mock_transport()
         BackendHttpClient.set_transport(transport)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
+        self.ctx = make_auth_context(self.bob_token)
 
     def tearDown(self) -> None:
         BackendHttpClient.set_transport(None)
@@ -94,7 +97,7 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
             description="API endpoint returning 504 gateway timeout.",
             category="technical",
             priority="urgent",
-            session_token=self.bob_token,
+            ctx=self.ctx,
         )
         self.assertTrue(result["success"])
         self.assertEqual(result["data"]["category"], "technical")
@@ -102,13 +105,13 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
 
     async def test_update_status_success(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "open"
-        result = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", session_token=self.bob_token)
+        result = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.ctx)
         self.assertTrue(result["success"])
         self.assertEqual(result["data"]["status"], "in_progress")
 
     async def test_update_status_invalid_status(self):
         with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
-            result = await update_ticket_status(CHARLIE_TICKET_ID, "flying_in_space", session_token=self.bob_token)
+            result = await update_ticket_status(CHARLIE_TICKET_ID, "flying_in_space", ctx=self.ctx)
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
 
