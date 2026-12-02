@@ -245,6 +245,74 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
         res_alice = await sensitive_op(ctx=alice_ctx)
         self.assertTrue(res_alice["success"])
 
+    async def test_dynamic_permissions_govern_create_and_status_not_role_names(self):
+        # 1. Custom customer role (not named 'End_Customer') lacking org/status perms
+        vip_customer = {
+            "user_id": "12345678-1111-1111-1111-111111111111",
+            "customer_id": CHARLIE_CONTEXT["customer_id"],
+            "org_id": CHARLIE_CONTEXT["org_id"],
+            "role": "VIP_Customer",
+            "permissions": ["ticket.read:own", "ticket.write:own"],
+            "is_active": True,
+        }
+        vip_tok = generate_jwt(vip_customer, lean=False)
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+            # create_ticket omits spoofed customer_id because caller lacks ticket.write:org
+            res_create = await create_ticket(
+                title="VIP customer ticket",
+                description="Should bind own customer_id based on permissions.",
+                customer_id="99999999-9999-9999-9999-999999999999",
+                ctx=make_auth_context(vip_tok),
+            )
+            self.assertTrue(res_create["success"])
+            self.assertEqual(res_create["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+
+            # update_ticket_status blocks non-closed transition because caller lacks ticket.status:update
+            res_status = await update_ticket_status(
+                CHARLIE_TICKET_ID,
+                "in_progress",
+                ctx=make_auth_context(vip_tok),
+            )
+            self.assertFalse(res_status["success"])
+            self.assertEqual(res_status["error"]["code"], "FORBIDDEN")
+            self.assertEqual(res_status["error"]["details"]["error_type"], "PermissionDenied")
+
+        # 2. Role named 'End_Customer' that dynamically holds org/status perms is honored by permissions
+        elevated_role_user = {
+            "user_id": BOB_CONTEXT["user_id"],
+            "customer_id": None,
+            "org_id": BOB_CONTEXT["org_id"],
+            "role": "End_Customer",
+            "permissions": ["ticket.read:org", "ticket.write:org", "ticket.status:update"],
+            "is_active": True,
+        }
+        elevated_tok = "elevated_opaque_tok"
+        self.state.opaque_tokens[elevated_tok] = elevated_role_user
+        with patch("utils.auth.settings", MagicMock(
+            VERIFY_TOKEN_MODE="remote",
+            BACKEND_URL="http://backend.local",
+            AUTH_ME_URL="",
+            AUTH_VERIFY_URL="",
+            VERIFY_TOKEN_TIMEOUT=5.0,
+            REQUIRE_AUTH_CONTEXT=True,
+        )):
+            res_staff_create = await create_ticket(
+                title="Delegated ticket",
+                description="Permitted via ticket.write:org regardless of role string.",
+                customer_id=CHARLIE_CONTEXT["customer_id"],
+                ctx=make_auth_context(elevated_tok),
+            )
+            self.assertTrue(res_staff_create["success"])
+            self.assertEqual(res_staff_create["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+
+            res_staff_status = await update_ticket_status(
+                CHARLIE_TICKET_ID,
+                "in_progress",
+                ctx=make_auth_context(elevated_tok),
+            )
+            self.assertTrue(res_staff_status["success"])
+            self.assertEqual(res_staff_status["data"]["status"], "in_progress")
+
 
 if __name__ == "__main__":
     unittest.main()

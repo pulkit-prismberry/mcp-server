@@ -87,7 +87,7 @@ def has_permission(user_context: Optional[dict[str, Any]], required_permission: 
         "tickets:update": ["ticket.status:update"],
         "notes:create": ["ticket.note:write"],
         "tickets:read_own": ["ticket.read:own"],
-        "tickets:create": ["ticket.write:own", "ticket.write:org"],
+        "tickets:create": ["ticket.write:own"],
         "tickets:close_own": ["ticket.status:close_own"],
     }
     for perm in perms:

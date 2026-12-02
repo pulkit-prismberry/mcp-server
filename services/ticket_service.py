@@ -173,8 +173,8 @@ class TicketService:
         if product_name and str(product_name).strip():
             payload["product_name"] = str(product_name).strip()
 
-        # Customer callers never forward customer_id; Backend binds own customer_id from token.
-        if has_permission(ctx, "ticket.write:org") and ctx.get("role") != "End_Customer":
+        # Only callers with org-wide write permission may assign customer_id; otherwise Backend binds caller's own customer_id.
+        if has_permission(ctx, "ticket.write:org"):
             if customer_id and str(customer_id).strip():
                 payload["customer_id"] = str(customer_id).strip()
 
@@ -215,12 +215,12 @@ class TicketService:
                 f"Invalid status '{status}'. Must be one of: {', '.join(sorted(VALID_STATUSES))}",
             )
 
-        if (not has_permission(ctx, "ticket.status:update") or ctx.get("role") == "End_Customer") and norm_status != "closed":
+        if not has_permission(ctx, "ticket.status:update") and norm_status != "closed":
             return enforce_permissions(
                 ctx,
                 "ticket.status:update",
                 tool_name="update_ticket_status",
-                message="Customers may only close their own resolved tickets.",
+                message="Callers without 'ticket.status:update' may only close their own resolved tickets.",
             )
 
         tid = str(ticket_id).strip()
