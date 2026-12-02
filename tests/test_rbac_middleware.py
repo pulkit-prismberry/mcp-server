@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT, DAVE_CONTEXT
 from server import mcp
 from services.backend_client import BackendHttpClient
+from services.ticket_service import TicketService
 from tests.mock_backend import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, DAVE_TICKET_ID, build_mock_transport
 from tools.tickets import (
     add_internal_note,
@@ -15,6 +16,7 @@ from tools.tickets import (
     update_ticket_status,
 )
 from utils.auth import generate_jwt, make_auth_context, strip_untrusted_identity_fields
+from utils.rbac import _resolve_forward_token, require_permissions
 
 
 class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
@@ -175,6 +177,73 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
         self.assertEqual(res["error"]["details"]["error_type"], "PermissionDenied")
         self.assertEqual(res["error"]["details"]["role"], "End_Customer")
+
+
+class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase):
+    """Verify defense-in-depth RBAC in TicketService and reusable decorator options."""
+
+    def setUp(self) -> None:
+        transport, self.state = build_mock_transport()
+        BackendHttpClient.set_transport(transport)
+
+    def tearDown(self) -> None:
+        BackendHttpClient.set_transport(None)
+
+    async def test_service_layer_blocks_unauthorized_calls_before_backend_http(self):
+        bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
+        charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
+
+        res_refund = await TicketService.issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
+            amount="25.00",
+            reason="Direct service escalation",
+            idempotency_key="idemp-svc-rbac-1",
+            session_token=bob_tok,
+        )
+        self.assertFalse(res_refund["success"])
+        self.assertEqual(res_refund["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res_refund["error"]["details"]["error_type"], "PermissionDenied")
+        self.assertEqual(res_refund["error"]["details"]["required_permissions"], ["refund.issue"])
+        self.assertEqual(res_refund["error"]["details"]["caller_permissions"], BOB_CONTEXT["permissions"])
+
+        res_note = await TicketService.add_internal_note(
+            ticket_id=CHARLIE_TICKET_ID,
+            note="Direct service note attempt",
+            session_token=charlie_tok,
+        )
+        self.assertFalse(res_note["success"])
+        self.assertEqual(res_note["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res_note["error"]["details"]["error_type"], "PermissionDenied")
+
+        res_reopen = await TicketService.update_ticket_status(
+            ticket_id=CHARLIE_TICKET_ID,
+            status="in_progress",
+            session_token=charlie_tok,
+        )
+        self.assertFalse(res_reopen["success"])
+        self.assertEqual(res_reopen["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res_reopen["error"]["details"]["error_type"], "PermissionDenied")
+
+        business_calls = [r for r in self.state.requests if "/auth/me" not in r.url.path]
+        self.assertEqual(business_calls, [])
+
+    async def test_require_all_decorator_mode_and_empty_forward_token(self):
+        self.assertIsNone(_resolve_forward_token({}, None))
+
+        @require_permissions("ticket.read:org", "refund.issue", require_all=True)
+        async def sensitive_op(ctx=None):
+            return {"success": True, "data": "ok", "error": None}
+
+        bob_ctx = make_auth_context(generate_jwt(BOB_CONTEXT, lean=True))
+        res_bob = await sensitive_op(ctx=bob_ctx)
+        self.assertFalse(res_bob["success"])
+        self.assertEqual(res_bob["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res_bob["error"]["details"]["error_type"], "PermissionDenied")
+        self.assertEqual(res_bob["error"]["details"]["required_permissions"], ["ticket.read:org", "refund.issue"])
+
+        alice_ctx = make_auth_context(generate_jwt(ALICE_CONTEXT, lean=True))
+        res_alice = await sensitive_op(ctx=alice_ctx)
+        self.assertTrue(res_alice["success"])
 
 
 if __name__ == "__main__":

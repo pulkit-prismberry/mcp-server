@@ -1,4 +1,4 @@
-"""Tool-level RBAC & prompt-injection hardening middleware enforcing Contract v3.0 prior to Backend calls."""
+"""Tool-level RBAC & prompt-injection hardening middleware enforcing Contract v3.0 prior to Backend/DB execution."""
 from functools import wraps
 import inspect
 import logging
@@ -30,6 +30,7 @@ class PermissionDeniedError(Exception):
         required_permissions: tuple[str, ...],
         tool_name: str,
         role: Optional[str] = None,
+        caller_permissions: Optional[list[str]] = None,
     ):
         super().__init__(message)
         self.code = "FORBIDDEN"
@@ -38,12 +39,49 @@ class PermissionDeniedError(Exception):
             "error_type": "PermissionDenied",
             "tool": tool_name,
             "required_permissions": list(required_permissions),
+            "caller_permissions": list(caller_permissions or []),
             "role": role,
         }
 
     def to_response(self) -> dict[str, Any]:
         """Serialize into the Contract v3.0 error envelope."""
         return error_response(self.code, self.message, details=self.details)
+
+
+def enforce_permissions(
+    verified_ctx: dict[str, Any],
+    *required_permissions: str,
+    tool_name: str,
+    require_all: bool = False,
+    message: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Verify caller holds required canonical permissions; return structured PermissionDenied envelope if not."""
+    if not required_permissions:
+        return None
+
+    matcher = all if require_all else any
+    if matcher(has_permission(verified_ctx, perm) for perm in required_permissions):
+        return None
+
+    role = verified_ctx.get("role")
+    caller_perms = list(verified_ctx.get("permissions") or [])
+    err_msg = message or (
+        f"Permission denied for '{tool_name}'. "
+        f"Requires {'all' if require_all else 'one'} of: {', '.join(required_permissions)}."
+    )
+    logger.warning(
+        "RBAC PermissionDenied on '%s' for role='%s' (required=%s).",
+        tool_name,
+        role,
+        list(required_permissions),
+    )
+    return PermissionDeniedError(
+        message=err_msg,
+        required_permissions=required_permissions,
+        tool_name=tool_name,
+        role=role,
+        caller_permissions=caller_perms,
+    ).to_response()
 
 
 def _prepare_request(
@@ -81,11 +119,12 @@ def _resolve_forward_token(verified_ctx: dict[str, Any], effective_token: Option
         return normalized
     if verified_ctx.get("user_id"):
         return generate_jwt(verified_ctx, lean=True)
-    return Nonec
+    return None
 
 
 def require_permissions(
     *required_permissions: str,
+    require_all: bool = False,
     message: Optional[str] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator enforcing authentication and canonical permissions before tool & Backend execution.
@@ -110,19 +149,15 @@ def require_permissions(
                 except AuthVerificationError as exc:
                     return error_response(exc.code, exc.message)
 
-                if required_permissions and not any(
-                    has_permission(verified_ctx, perm) for perm in required_permissions
-                ):
-                    err_msg = message or (
-                        f"Permission denied for '{func.__name__}'. "
-                        f"Requires one of: {', '.join(required_permissions)}."
-                    )
-                    return PermissionDeniedError(
-                        message=err_msg,
-                        required_permissions=required_permissions,
-                        tool_name=func.__name__,
-                        role=verified_ctx.get("role"),
-                    ).to_response()
+                denied = enforce_permissions(
+                    verified_ctx,
+                    *required_permissions,
+                    tool_name=func.__name__,
+                    require_all=require_all,
+                    message=message,
+                )
+                if denied is not None:
+                    return denied
 
                 forward_token = _resolve_forward_token(verified_ctx, effective_token)
                 ctx_reset = _REQUEST_VERIFIED_CTX.set(verified_ctx)
@@ -147,19 +182,15 @@ def require_permissions(
             except AuthVerificationError as exc:
                 return error_response(exc.code, exc.message)
 
-            if required_permissions and not any(
-                has_permission(verified_ctx, perm) for perm in required_permissions
-            ):
-                err_msg = message or (
-                    f"Permission denied for '{func.__name__}'. "
-                    f"Requires one of: {', '.join(required_permissions)}."
-                )
-                return PermissionDeniedError(
-                    message=err_msg,
-                    required_permissions=required_permissions,
-                    tool_name=func.__name__,
-                    role=verified_ctx.get("role"),
-                ).to_response()
+            denied = enforce_permissions(
+                verified_ctx,
+                *required_permissions,
+                tool_name=func.__name__,
+                require_all=require_all,
+                message=message,
+            )
+            if denied is not None:
+                return denied
 
             forward_token = _resolve_forward_token(verified_ctx, effective_token)
             ctx_reset = _REQUEST_VERIFIED_CTX.set(verified_ctx)

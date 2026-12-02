@@ -14,6 +14,7 @@ from utils.auth import (
     normalize_bearer_token,
     resolve_verified_user_context_async,
 )
+from utils.rbac import enforce_permissions
 from utils.responses import error_response
 
 logger = logging.getLogger(__name__)
@@ -66,9 +67,13 @@ class TicketService:
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Retrieve ticket details from Backend REST API."""
-        _ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(ctx, "ticket.read:org", "ticket.read:own", tool_name="get_ticket_details")
+        if denied is not None:
+            return denied
 
         tid = str(ticket_id).strip()
         if not tid:
@@ -93,9 +98,13 @@ class TicketService:
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Search tickets via Backend GET /api/v1/tickets."""
-        _ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(ctx, "ticket.read:org", "ticket.read:own", tool_name="search_tickets")
+        if denied is not None:
+            return denied
 
         params: dict[str, Any] = {
             "query": query.strip() if isinstance(query, str) and query.strip() else None,
@@ -128,6 +137,10 @@ class TicketService:
         ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(ctx, "ticket.write:org", "ticket.write:own", tool_name="create_ticket")
+        if denied is not None:
+            return denied
 
         norm_category = category.strip().lower()
         if norm_category not in VALID_CATEGORIES:
@@ -181,15 +194,33 @@ class TicketService:
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Update ticket lifecycle status via Backend PATCH /api/v1/tickets/{ticket_id}/status."""
-        _ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.status:update",
+            "ticket.read:own",
+            "ticket.write:own",
+            tool_name="update_ticket_status",
+        )
+        if denied is not None:
+            return denied
 
         norm_status = status.strip().lower()
         if norm_status not in VALID_STATUSES:
             return error_response(
                 "VALIDATION_ERROR",
                 f"Invalid status '{status}'. Must be one of: {', '.join(sorted(VALID_STATUSES))}",
+            )
+
+        if (not has_permission(ctx, "ticket.status:update") or ctx.get("role") == "End_Customer") and norm_status != "closed":
+            return enforce_permissions(
+                ctx,
+                "ticket.status:update",
+                tool_name="update_ticket_status",
+                message="Customers may only close their own resolved tickets.",
             )
 
         tid = str(ticket_id).strip()
@@ -219,9 +250,18 @@ class TicketService:
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Add staff-only internal note via Backend POST /api/v1/tickets/{ticket_id}/notes."""
-        _ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.note:write",
+            tool_name="add_internal_note",
+            message="Only staff with 'ticket.note:write' permission can add internal notes.",
+        )
+        if denied is not None:
+            return denied
 
         tid = str(ticket_id).strip()
         if not tid:
@@ -253,9 +293,18 @@ class TicketService:
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Execute refund via Backend POST /api/v1/invoices/{invoice_id}/refund."""
-        _ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
         if auth_err:
             return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "refund.issue",
+            tool_name="issue_refund",
+            message="Only users with 'refund.issue' permission can execute refunds.",
+        )
+        if denied is not None:
+            return denied
 
         inv_id = str(invoice_id).strip()
         if not inv_id:

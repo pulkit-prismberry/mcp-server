@@ -4,7 +4,6 @@ from mcp.server.fastmcp import Context
 from pydantic import Field
  
 from services.ticket_service import TicketService
-from utils.auth import extract_token_from_mcp_context
 from utils.rbac import require_permissions
 from utils.responses import error_response
  
