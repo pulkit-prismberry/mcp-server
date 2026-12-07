@@ -9,8 +9,19 @@ import uuid
 
 import httpx
 
-from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT, DAVE_CONTEXT
-from utils.auth import has_permission, verify_and_consume_approval_token, verify_jwt
+from data.mock_identities import (
+    ALICE_CONTEXT,
+    BOB_CONTEXT,
+    CHARLIE_CONTEXT,
+    DAVE_CONTEXT,
+    IDENTITIES_BY_USER_ID,
+)
+from utils.auth import (
+    get_user_cache_key,
+    has_permission,
+    verify_and_consume_approval_token,
+    verify_jwt,
+)
 
 ORG_A_ID = ALICE_CONTEXT["org_id"]
 ORG_B_ID = DAVE_CONTEXT["org_id"]
@@ -124,6 +135,38 @@ class MockBackendState:
         }
         self.notes: list[dict[str, Any]] = []
         self.refund_idempotency: dict[tuple[str, str], dict[str, Any]] = {}
+        self.user_context_cache: dict[str, dict[str, Any]] = {}
+        self.user_role_overrides: dict[str, dict[str, Any]] = {}
+        self.roles: dict[str, dict[str, Any]] = {
+            "role-org-a-admin": {
+                "id": "role-org-a-admin",
+                "org_id": ORG_A_ID,
+                "name": "Org_Admin",
+                "permissions": list(ALICE_CONTEXT["permissions"]),
+            },
+            "role-org-a-agent": {
+                "id": "role-org-a-agent",
+                "org_id": ORG_A_ID,
+                "name": "Support_Agent",
+                "permissions": list(BOB_CONTEXT["permissions"]),
+            },
+            "role-org-a-customer": {
+                "id": "role-org-a-customer",
+                "org_id": ORG_A_ID,
+                "name": "End_Customer",
+                "permissions": list(CHARLIE_CONTEXT["permissions"]),
+            },
+            "role-org-b-admin": {
+                "id": "role-org-b-admin",
+                "org_id": ORG_B_ID,
+                "name": "Org_Admin",
+                "permissions": list(DAVE_CONTEXT["permissions"]),
+            },
+        }
+
+    def invalidate_user_cache(self, user_id: str) -> None:
+        """Delete `cache:user:{user_id}` from simulated Redis cache (Contract v3.1 Section 2.C)."""
+        self.user_context_cache.pop(get_user_cache_key(user_id), None)
 
 
 def _err(status_code: int, code: str, message: str, details: Optional[Any] = None) -> httpx.Response:
@@ -139,12 +182,17 @@ def _authenticate(request: httpx.Request, state: MockBackendState) -> Optional[d
         return None
     token = auth_hdr[7:].strip()
     if token in state.opaque_tokens:
-        ctx = state.opaque_tokens[token]
+        ctx = dict(state.opaque_tokens[token])
+        ctx["_is_opaque"] = True
         return ctx if ctx.get("is_active", True) else None
     try:
         ctx = verify_jwt(token)
         if not ctx.get("is_active", True):
             return None
+        override = state.user_role_overrides.get(ctx["user_id"])
+        if override:
+            ctx = dict(ctx)
+            ctx.update(override)
         return ctx
     except Exception:
         return None
@@ -168,10 +216,26 @@ def build_mock_transport(state: Optional[MockBackendState] = None) -> tuple[http
         if not caller:
             return _err(401, "UNAUTHORIZED", "Invalid or expired token")
 
-        if path in ("/api/v1/auth/me", "/auth/me") and method == "GET":
-            return httpx.Response(
-                200,
-                json={
+        if path == "/api/v1/auth/me" and method == "GET":
+            if caller.get("_is_opaque"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": caller["user_id"],
+                        "user_id": caller["user_id"],
+                        "email": caller.get("email"),
+                        "full_name": caller.get("full_name"),
+                        "org_id": caller["org_id"],
+                        "customer_id": caller.get("customer_id"),
+                        "role": caller["role"],
+                        "permissions": caller.get("permissions", []),
+                        "authorized_kb_tiers": caller.get("authorized_kb_tiers", ["public"]),
+                    },
+                )
+            cache_key = get_user_cache_key(caller["user_id"])
+            cached_me = st.user_context_cache.get(cache_key)
+            if cached_me is None:
+                cached_me = {
                     "id": caller["user_id"],
                     "user_id": caller["user_id"],
                     "email": caller.get("email"),
@@ -179,9 +243,40 @@ def build_mock_transport(state: Optional[MockBackendState] = None) -> tuple[http
                     "org_id": caller["org_id"],
                     "customer_id": caller.get("customer_id"),
                     "role": caller["role"],
-                    "permissions": caller.get("permissions", []),
-                    "authorized_kb_tiers": caller.get("authorized_kb_tiers", ["public"]),
-                },
+                    "permissions": list(caller.get("permissions", [])),
+                    "authorized_kb_tiers": list(caller.get("authorized_kb_tiers", ["public"])),
+                }
+                st.user_context_cache[cache_key] = cached_me
+            return httpx.Response(200, json=dict(cached_me))
+
+        # PATCH / PUT /api/v1/roles/{role_id} -> invalidate `cache:user:{user_id}` for affected users
+        if path.startswith("/api/v1/roles/") and method in ("PATCH", "PUT") and path.count("/") == 4:
+            if not has_permission(caller, "role.manage"):
+                return _err(403, "FORBIDDEN", "Missing role.manage permission")
+            role_id = path.rsplit("/", 1)[-1]
+            role_rec = st.roles.get(role_id)
+            if not role_rec or role_rec["org_id"] != caller["org_id"]:
+                return _err(404, "NOT_FOUND", "Role not found")
+            body = json.loads(request.content.decode("utf-8"))
+            old_name = role_rec["name"]
+            if "name" in body and body["name"]:
+                role_rec["name"] = body["name"]
+            if "permissions" in body and isinstance(body["permissions"], list):
+                role_rec["permissions"] = list(body["permissions"])
+
+            invalidated_keys: list[str] = []
+            for uid, ident in IDENTITIES_BY_USER_ID.items():
+                current_role = st.user_role_overrides.get(uid, {}).get("role", ident.get("role"))
+                if ident.get("org_id") == caller["org_id"] and current_role in (old_name, role_rec["name"]):
+                    st.user_role_overrides[uid] = {
+                        "role": role_rec["name"],
+                        "permissions": list(role_rec["permissions"]),
+                    }
+                    st.invalidate_user_cache(uid)
+                    invalidated_keys.append(get_user_cache_key(uid))
+            return httpx.Response(
+                200,
+                json={**role_rec, "invalidated_cache_keys": invalidated_keys},
             )
 
         # GET /api/v1/tickets

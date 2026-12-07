@@ -37,14 +37,15 @@ To guarantee instant permission revocation and support custom roles per company,
 }
 ```
 
-### C. User Context Resolution (`GET /auth/me`)
-1. **Flow:** LangGraph calls `GET /auth/me` once at the start of a user session.
-2. **Caching & Instant Revocation:** Backend caches resolved identity in Redis (`user:{user_id}:context`, TTL 5 minutes). When an administrator edits a role or user permissions, the backend immediately deletes the Redis key, providing zero-lag permission updates.
+### C. User Context Resolution (`GET /api/v1/auth/me`)
+1. **Flow:** LangGraph calls `GET /api/v1/auth/me` once at the start of a user session.
+2. **Caching & Instant Revocation:** Backend caches resolved identity in Redis (`cache:user:{user_id}`, TTL 5 minutes). When an administrator edits a role or permissions via `/api/v1/roles`, the backend immediately deletes affected Redis keys, providing zero-lag permission updates.
 3. **Disabled Users:** If `users.is_active = FALSE`, `/auth/me` returns `401 UNAUTHORIZED` (`"Account is disabled"`).
 4. **Response Schema:**
 ```json
 {
   "id": "aaaaaaa1-1111-1111-1111-111111111111",
+  "user_id": "aaaaaaa1-1111-1111-1111-111111111111",
   "email": "alice@orga.com",
   "full_name": "Alice Admin",
   "org_id": "11111111-1111-1111-1111-111111111111",

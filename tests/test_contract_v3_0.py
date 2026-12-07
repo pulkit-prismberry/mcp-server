@@ -40,7 +40,7 @@ from utils.auth import (
 
 
 class TestContractV30IdentitiesAndAuth(unittest.TestCase):
-    """Tests Section 1 & Section 2: Deterministic Identities, Lean Tokens, /auth/me."""
+    """Tests Section 1 & Section 2: Deterministic Identities, Lean Tokens, /api/v1/auth/me."""
 
     def test_deterministic_identities_and_metadata(self):
         self.assertEqual(ALICE_CONTEXT["user_id"], "aaaaaaa1-1111-1111-1111-111111111111")
@@ -95,11 +95,12 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
             update_live_user_role(alice_uuid, new_role="Org_Admin", new_permissions=["*"])
 
     def test_auth_me_endpoint_resolution(self):
-        """Verify GET /auth/me resolution schema and disabled user handling (Section 2.C)."""
+        """Verify GET /api/v1/auth/me resolution schema and disabled user handling (Contract v3.1 Section 2.C)."""
         with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
             status_code, me_data = resolve_auth_me("alice")
         self.assertEqual(status_code, 200)
         self.assertEqual(me_data["id"], ALICE_CONTEXT["user_id"])
+        self.assertEqual(me_data["user_id"], ALICE_CONTEXT["user_id"])
         self.assertEqual(me_data["email"], "alice@orga.com")
         self.assertEqual(me_data["full_name"], "Alice Admin")
         self.assertEqual(me_data["org_id"], ALICE_CONTEXT["org_id"])

@@ -1,4 +1,5 @@
-"""Authentication utilities, deterministic test identities, and zero-trust token helpers (Contract v3.0 Locked)."""
+"""Authentication utilities, deterministic test identities, and zero-trust token helpers (Contract v3.1 Locked)."""
+from collections.abc import Mapping
 from contextvars import ContextVar
 import hashlib
 import hmac
@@ -104,9 +105,41 @@ def get_identity_by_uuid(user_id: str) -> Optional[dict[str, Any]]:
     return IDENTITIES_BY_USER_ID.get(str(user_id).strip())
 
 
+AUTH_ME_PATH = "/api/v1/auth/me"
+ROLES_BASE_PATH = "/api/v1/roles"
+USER_CACHE_KEY_PREFIX = "cache:user"
+_LIVE_USER_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def get_user_cache_key(user_id: str) -> str:
+    """Return canonical Redis cache key for resolved user context (Contract v3.1 Section 2.C)."""
+    return f"{USER_CACHE_KEY_PREFIX}:{str(user_id).strip()}"
+
+
+def invalidate_live_user_cache(user_id: str) -> bool:
+    """Immediately delete `cache:user:{user_id}` from local user cache on role/permission edits."""
+    if not user_id:
+        return False
+    return _LIVE_USER_CACHE.pop(get_user_cache_key(user_id), None) is not None
+
+
 def get_live_user_context(user_id: str) -> Optional[dict[str, Any]]:
-    """Dynamically resolve live user context from local store for offline unit tests (Section 2.B & 2.D)."""
-    return get_identity_by_uuid(user_id)
+    """Dynamically resolve live user context using `cache:user:{user_id}` cache-aside for offline tests."""
+    if not user_id:
+        return None
+    cache_key = get_user_cache_key(user_id)
+    cached = _LIVE_USER_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+    identity = get_identity_by_uuid(user_id)
+    if identity is not None:
+        snapshot = dict(identity)
+        resolved_id = snapshot.get("user_id") or snapshot.get("id")
+        snapshot["id"] = str(resolved_id) if resolved_id else None
+        snapshot["user_id"] = str(resolved_id) if resolved_id else None
+        _LIVE_USER_CACHE[cache_key] = snapshot
+        return dict(snapshot)
+    return None
 
 
 def update_live_user_role(
@@ -114,12 +147,13 @@ def update_live_user_role(
     new_role: str,
     new_permissions: Optional[list[str]] = None,
 ) -> None:
-    """Instant permission & role update / revocation in the live store (Section 2.B & 2.C)."""
+    """Update role/permissions (simulating `/api/v1/roles`) and immediately delete `cache:user:{user_id}`."""
     uid = str(user_id).strip()
     if uid in IDENTITIES_BY_USER_ID:
         IDENTITIES_BY_USER_ID[uid]["role"] = new_role
         if new_permissions is not None:
             IDENTITIES_BY_USER_ID[uid]["permissions"] = new_permissions
+    invalidate_live_user_cache(uid)
 
 
 # JWT Configuration (loaded from config.settings / .env)
@@ -216,9 +250,9 @@ def verify_jwt(token: str) -> dict[str, Any]:
 
 
 def resolve_auth_me(user_context_or_id: Any) -> tuple[int, dict[str, Any]]:
-    """User Context Resolution (GET /auth/me) as defined in Section 2.C.
+    """User Context Resolution (`GET /api/v1/auth/me`) as defined in Contract v3.1 Section 2.C.
 
-    Returns tuple (status_code, response_dict).
+    Returns tuple (status_code, response_dict) including both `id` and `user_id`.
     If user is disabled (is_active=False), returns 401 UNAUTHORIZED.
     """
     try:
@@ -243,6 +277,7 @@ def resolve_auth_me(user_context_or_id: Any) -> tuple[int, dict[str, Any]]:
 
     return 200, {
         "id": ctx["user_id"],
+        "user_id": ctx["user_id"],
         "email": ctx.get("email"),
         "full_name": ctx.get("full_name", ctx.get("email", "").split("@")[0].capitalize()),
         "org_id": ctx["org_id"],
@@ -267,14 +302,21 @@ class AuthVerificationError(Exception):
 
 
 def _validate_verified_context(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Ensure verified context has mandatory user_id, org_id, role and is active."""
+    """Ensure verified context has consistent id/user_id, org_id, role and is active."""
     if not isinstance(ctx, dict):
         raise AuthVerificationError("Verified auth payload must be a JSON object.")
 
     if ctx.get("is_active") is False:
         raise AuthVerificationError("Account is disabled")
 
-    user_id = ctx.get("user_id") or ctx.get("sub") or ctx.get("id")
+    raw_id = ctx.get("id")
+    raw_user_id = ctx.get("user_id")
+    if raw_id and raw_user_id and str(raw_id) != str(raw_user_id):
+        raise AuthVerificationError(
+            "Verified user context has mismatched id and user_id claims."
+        )
+
+    user_id = raw_user_id or ctx.get("sub") or raw_id
     org_id = ctx.get("org_id")
     role = ctx.get("role")
 
@@ -310,14 +352,14 @@ def _parse_auth_me_response(response: httpx.Response) -> dict[str, Any]:
 
     if response.status_code != 200:
         raise AuthVerificationError(
-            f"GET /auth/me failed with status {response.status_code}.",
+            f"GET /api/v1/auth/me failed with status {response.status_code}.",
             code="UNAUTHORIZED",
         )
 
     try:
         data = response.json()
     except Exception as exc:
-        raise AuthVerificationError("Malformed JSON from GET /auth/me.") from exc
+        raise AuthVerificationError("Malformed JSON from GET /api/v1/auth/me.") from exc
 
     if isinstance(data, dict):
         if isinstance(data.get("data"), dict):
@@ -333,12 +375,12 @@ def verify_token_via_backend(
     verify_url: Optional[str] = None,
     timeout: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Resolve and verify caller context via backend `GET /api/v1/auth/me` (Contract v3.0 Section 2.C)."""
+    """Resolve and verify caller context via backend `GET /api/v1/auth/me` (Contract v3.1 Section 2.C)."""
     url = (
         verify_url
         or settings.AUTH_ME_URL
         or settings.AUTH_VERIFY_URL
-        or f"{settings.BACKEND_URL.rstrip('/')}/api/v1/auth/me"
+        or f"{settings.BACKEND_URL.rstrip('/')}{AUTH_ME_PATH}"
     )
     req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
     raw_token = normalize_bearer_token(token) or token
@@ -370,7 +412,7 @@ async def verify_token_via_backend_async(
         verify_url
         or settings.AUTH_ME_URL
         or settings.AUTH_VERIFY_URL
-        or f"{settings.BACKEND_URL.rstrip('/')}/api/v1/auth/me"
+        or f"{settings.BACKEND_URL.rstrip('/')}{AUTH_ME_PATH}"
     )
     req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
     raw_token = normalize_bearer_token(token) or token
@@ -761,41 +803,41 @@ def extract_token_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
             req_ctx = None
 
         if req_ctx is None:
-            if hasattr(ctx, "meta"):
+            if hasattr(ctx, "meta") or hasattr(ctx, "request"):
                 req_ctx = ctx
             elif isinstance(ctx, dict):
                 req_ctx = ctx.get("request_context") or ctx
 
         if req_ctx is not None:
-            meta = getattr(req_ctx, "meta", None) if not isinstance(req_ctx, dict) else req_ctx.get("meta")
+            meta = req_ctx.get("meta") if isinstance(req_ctx, dict) else getattr(req_ctx, "meta", None)
             if meta is not None:
                 for key in token_keys:
-                    val = meta.get(key) if isinstance(meta, dict) else getattr(meta, key, None)
+                    val = meta.get(key) if (isinstance(meta, Mapping) or hasattr(meta, "get")) else getattr(meta, key, None)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
                 # Check Pydantic model_extra if meta is a BaseModel with extra="allow"
                 extra = getattr(meta, "model_extra", None)
-                if isinstance(extra, dict):
+                if isinstance(extra, Mapping):
                     for key in token_keys:
                         val = extra.get(key)
                         if isinstance(val, str) and val.strip():
                             return val.strip()
 
             http_req = (
-                getattr(req_ctx, "request", None)
-                if not isinstance(req_ctx, dict)
-                else req_ctx.get("request")
+                req_ctx.get("request")
+                if isinstance(req_ctx, dict)
+                else getattr(req_ctx, "request", None)
             )
             headers = None
             if http_req is not None:
                 headers = (
-                    getattr(http_req, "headers", None)
-                    if not isinstance(http_req, dict)
-                    else http_req.get("headers")
+                    http_req.get("headers")
+                    if isinstance(http_req, dict)
+                    else getattr(http_req, "headers", None)
                 )
             if headers is not None:
                 for hdr in ("authorization", "Authorization", "x-session-token"):
-                    val = headers.get(hdr) if isinstance(headers, dict) else getattr(headers, hdr, None)
+                    val = headers.get(hdr) if (isinstance(headers, Mapping) or hasattr(headers, "get")) else getattr(headers, hdr, None)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
 

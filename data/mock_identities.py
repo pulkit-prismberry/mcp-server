@@ -1,8 +1,8 @@
-"""Deterministic test identities mandated by Team Contract v3.0 Locked (Section 1).
+"""Deterministic test identities mandated by Team Contract v3.1 Locked (Section 1).
 
 Used strictly for local unit tests, database seeding, and offline dev mode
 (`VERIFY_TOKEN_MODE=local`). In production (`VERIFY_TOKEN_MODE=remote`), all
-user context is resolved dynamically from the backend `GET /auth/me` endpoint.
+user context is resolved dynamically from the backend `GET /api/v1/auth/me` endpoint.
 """
 from typing import Any
 

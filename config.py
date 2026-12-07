@@ -18,11 +18,16 @@ class Settings:
     SERVER_NAME: str = os.getenv("MCP_SERVER_NAME", "Multi-Tenant Support AI")
     DATA_DIR: Path = BASE_DIR / "data"
 
+    # MCP Server Transport (stdio default; streamable-http / sse for GUI Inspectors & HTTP clients)
+    MCP_TRANSPORT: str = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    MCP_HOST: str = os.getenv("MCP_HOST", "127.0.0.1")
+    MCP_PORT: int = int(os.getenv("MCP_PORT", "8001"))
+
     # Support AI Backend REST API Integration
     BACKEND_URL: str = os.getenv("BACKEND_URL", "http://localhost:8000")
     BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "10.0"))
 
-    # Contract v3.0 Section 2.C: User Context Resolution (GET /api/v1/auth/me)
+    # Contract v3.1 Section 2.C: User Context Resolution (GET /api/v1/auth/me)
     AUTH_ME_URL: str = os.getenv("AUTH_ME_URL", "")
     AUTH_VERIFY_URL: str = os.getenv("AUTH_VERIFY_URL", "")
     VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()
