@@ -1,4 +1,4 @@
-"""Comprehensive unit test suite for Team Contract v3.0 Locked (REST-delegated MCP)."""
+"""Comprehensive unit test suite for Team Contract v3.0/v3.1 (Direct PostgreSQL MCP)."""
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -8,13 +8,13 @@ from data.mock_identities import (
     CHARLIE_CONTEXT,
     DAVE_CONTEXT,
 )
-from services.backend_client import BackendHttpClient
-from tests.mock_backend import (
+from db.connection import DatabaseManager
+from tests.mock_db import (
     CHARLIE_INVOICE_ID,
     CHARLIE_TICKET_ID,
     ORG_B_CUSTOMER_ID,
     OTHER_ORG_A_TICKET_ID,
-    build_mock_transport,
+    build_mock_db,
 )
 from tools.tickets import (
     add_internal_note,
@@ -96,7 +96,7 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
 
     def test_auth_me_endpoint_resolution(self):
         """Verify GET /api/v1/auth/me resolution schema and disabled user handling (Contract v3.1 Section 2.C)."""
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             status_code, me_data = resolve_auth_me("alice")
         self.assertEqual(status_code, 200)
         self.assertEqual(me_data["id"], ALICE_CONTEXT["user_id"])
@@ -111,7 +111,7 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
 
         disabled_context = dict(ALICE_CONTEXT)
         disabled_context["is_active"] = False
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             status_code, err_data = resolve_auth_me(disabled_context)
         self.assertEqual(status_code, 401)
         self.assertEqual(err_data["error"]["code"], "UNAUTHORIZED")
@@ -122,11 +122,11 @@ class TestContractV30HealthProbes(unittest.IsolatedAsyncioTestCase):
     """Tests Section 3.C: Liveness vs Readiness Probes."""
 
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     def test_liveness_probe(self):
         live = check_liveness()
@@ -139,7 +139,7 @@ class TestContractV30HealthProbes(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_health_probe(self):
         health = await check_health()
         self.assertEqual(health["status"], "available")
-        self.assertEqual(health["backend"], "connected")
+        self.assertEqual(health["database"], "connected")
         self.assertEqual(health["version"], "2.0.0")
 
 
@@ -161,11 +161,11 @@ class TestContractV30RBACAndCanonicalPermissions(unittest.TestCase):
 
 
 class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
-    """Tests Section 6: The 6 Canonical MCP Tools and Negative Test Matrix over Backend REST."""
+    """Tests Section 6: The 6 Canonical MCP Tools and Negative Test Matrix directly against PostgreSQL."""
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
@@ -176,7 +176,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
         self.dave_ctx = make_auth_context(self.dave_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_tool1_get_ticket_details(self):
         res1 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
@@ -239,7 +239,8 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res3.get("success"))
         self.assertEqual(res3["error"]["code"], "NOT_FOUND")
 
-        res4 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", ctx=self.bob_ctx)
+        self.state.tickets[OTHER_ORG_A_TICKET_ID]["status"] = "closed"
+        res4 = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "resolved", ctx=self.bob_ctx)
         self.assertFalse(res4.get("success"))
         self.assertEqual(res4["error"]["code"], "CONFLICT")
 
@@ -277,7 +278,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             ctx=self.alice_ctx,
         )
         self.assertFalse(res2.get("success"))
-        self.assertEqual(res2["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res2["error"]["code"], "REQUIRES_APPROVAL")
 
         hmac_token = generate_approval_hmac(
             invoice_id=CHARLIE_INVOICE_ID,

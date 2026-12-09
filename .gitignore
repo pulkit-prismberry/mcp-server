@@ -7,10 +7,14 @@ venv/
 .vscode/venv/
 .venv/
 customer_support_tickets.csv
+MCP_TOOLS_CATALOG.md
 data/*.csv
 *.csv
 .pytest_cache/
 
 # Personal developer notes (not for version control)
 DEVELOPER_NOTES.md
+
+# Local SSL root certificates (e.g. AWS RDS global-bundle.pem)
+*.pem
 

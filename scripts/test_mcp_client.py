@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated MCP Client test script for Contract v3.0 Locked + Backend REST Delegation.
+"""Automated MCP Client test script (Direct PostgreSQL + Context JWT Auth).
 
 Connects to `server.py` over stdio transport using the official MCP Python SDK,
 verifies unauthenticated rejection (401), and injects Lean JWT session tokens via
@@ -34,7 +34,7 @@ def _assert_code(raw_text: str, expected_success: bool, expected_code: str | Non
 
 async def run_mcp_tests():
     server_params = StdioServerParameters(
-        command="python3",
+        command=sys.executable,
         args=[str(PROJECT_ROOT / "server.py")],
         env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)},
     )

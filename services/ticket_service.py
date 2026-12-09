@@ -1,17 +1,15 @@
-"""Service layer delegating all 6 canonical MCP tools to support_ai-backend REST APIs."""
+"""Service layer executing all 6 canonical MCP tools directly against PostgreSQL."""
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Optional
 
-from services.backend_client import BackendHttpClient
+from db.connection import DatabaseManager
+from db.ticket_repository import TicketRepository
 from utils.auth import (
     AuthVerificationError,
-    generate_jwt,
-    get_request_bearer_token,
     has_permission,
-    normalize_bearer_token,
     resolve_verified_user_context_async,
 )
 from utils.rbac import enforce_permissions
@@ -25,38 +23,27 @@ VALID_PRIORITIES = {"low", "medium", "high", "urgent"}
 VALID_CHANNELS = {"web", "chat", "email", "phone"}
 
 
-async def _resolve_caller_and_token(
+async def _resolve_caller(
     user_context: Optional[Any],
     session_token: Optional[str] = None,
-) -> tuple[Optional[dict[str, Any]], Optional[str], Optional[dict[str, Any]]]:
-    """Resolve verified caller context and bearer token to forward to Backend REST APIs."""
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Resolve and verify caller identity & permissions for direct database execution."""
     try:
         ctx = await resolve_verified_user_context_async(
             user_context=user_context,
             session_token=session_token,
         )
     except AuthVerificationError as exc:
-        return None, None, error_response(exc.code, exc.message)
+        return None, error_response(exc.code, exc.message)
 
-    forward_token = (
-        normalize_bearer_token(session_token)
-        or get_request_bearer_token()
-        or (generate_jwt(ctx, lean=True) if ctx.get("user_id") else None)
-    )
-    if not forward_token:
-        return None, None, error_response(
-            "UNAUTHORIZED",
-            "A verified Bearer session token is required.",
-        )
-
-    return ctx, forward_token, None
+    return ctx, None
 
 
 class TicketService:
-    """Async REST service delegating canonical MCP tool operations to support_ai-backend."""
+    """Async service enforcing domain validation & RBAC before direct PostgreSQL queries."""
 
     # -----------------------------------------------------------------------
-    # Tool 1: get_ticket_details -> GET /api/v1/tickets/{ticket_id}
+    # Tool 1: get_ticket_details
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -66,8 +53,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Retrieve ticket details from Backend REST API."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Retrieve ticket details directly from PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -79,10 +66,15 @@ class TicketService:
         if not tid:
             return error_response("VALIDATION_ERROR", "Ticket ID is required.")
 
-        return await BackendHttpClient.get(f"/api/v1/tickets/{tid}", token=token)
+        return await TicketRepository.get_ticket(
+            tid,
+            org_id=ctx["org_id"],
+            customer_id=ctx.get("customer_id"),
+            is_staff_read=has_permission(ctx, "ticket.read:org"),
+        )
 
     # -----------------------------------------------------------------------
-    # Tool 2: search_tickets -> GET /api/v1/tickets
+    # Tool 2: search_tickets
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -97,8 +89,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Search tickets via Backend GET /api/v1/tickets."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Search tickets directly in PostgreSQL using ILIKE and RBAC scoping."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -106,18 +98,20 @@ class TicketService:
         if denied is not None:
             return denied
 
-        params: dict[str, Any] = {
-            "query": query.strip() if isinstance(query, str) and query.strip() else None,
-            "status": status.strip().lower() if isinstance(status, str) and status.strip() else None,
-            "priority": priority.strip().lower() if isinstance(priority, str) and priority.strip() else None,
-            "category": category.strip().lower() if isinstance(category, str) and category.strip() else None,
-            "limit": limit,
-            "offset": offset,
-        }
-        return await BackendHttpClient.get("/api/v1/tickets", token=token, params=params)
+        return await TicketRepository.search_tickets(
+            org_id=ctx["org_id"],
+            customer_id=ctx.get("customer_id"),
+            is_staff_read=has_permission(ctx, "ticket.read:org"),
+            query=query.strip() if isinstance(query, str) and query.strip() else None,
+            status=status.strip().lower() if isinstance(status, str) and status.strip() else None,
+            priority=priority.strip().lower() if isinstance(priority, str) and priority.strip() else None,
+            category=category.strip().lower() if isinstance(category, str) and category.strip() else None,
+            limit=limit,
+            offset=offset,
+        )
 
     # -----------------------------------------------------------------------
-    # Tool 3: create_ticket -> POST /api/v1/tickets
+    # Tool 3: create_ticket
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -133,8 +127,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Create a new support ticket via Backend POST /api/v1/tickets."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Create a new support ticket directly in PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -163,25 +157,23 @@ class TicketService:
                 f"Invalid channel. Must be one of: {', '.join(sorted(VALID_CHANNELS))}",
             )
 
-        payload: dict[str, Any] = {
-            "title": title.strip(),
-            "description": description.strip(),
-            "category": norm_category,
-            "priority": norm_priority,
-            "channel": norm_channel,
-        }
-        if product_name and str(product_name).strip():
-            payload["product_name"] = str(product_name).strip()
+        clean_product = str(product_name).strip() if product_name and str(product_name).strip() else None
 
-        # Only callers with org-wide write permission may assign customer_id; otherwise Backend binds caller's own customer_id.
-        if has_permission(ctx, "ticket.write:org"):
-            if customer_id and str(customer_id).strip():
-                payload["customer_id"] = str(customer_id).strip()
-
-        return await BackendHttpClient.post("/api/v1/tickets", token=token, json_body=payload)
+        return await TicketRepository.create_ticket(
+            org_id=ctx["org_id"],
+            can_write_org=has_permission(ctx, "ticket.write:org"),
+            caller_customer_id=ctx.get("customer_id"),
+            target_customer_id=customer_id,
+            title=title.strip(),
+            description=description.strip(),
+            category=norm_category,
+            priority=norm_priority,
+            channel=norm_channel,
+            product_name=clean_product,
+        )
 
     # -----------------------------------------------------------------------
-    # Tool 4: update_ticket_status -> PATCH /api/v1/tickets/{ticket_id}/status
+    # Tool 4: update_ticket_status
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -193,8 +185,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Update ticket lifecycle status via Backend PATCH /api/v1/tickets/{ticket_id}/status."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Update ticket lifecycle status directly in PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -215,7 +207,8 @@ class TicketService:
                 f"Invalid status '{status}'. Must be one of: {', '.join(sorted(VALID_STATUSES))}",
             )
 
-        if not has_permission(ctx, "ticket.status:update") and norm_status != "closed":
+        can_update_status = has_permission(ctx, "ticket.status:update")
+        if not can_update_status and norm_status != "closed":
             return enforce_permissions(
                 ctx,
                 "ticket.status:update",
@@ -227,18 +220,19 @@ class TicketService:
         if not tid:
             return error_response("VALIDATION_ERROR", "Ticket ID is required.")
 
-        payload: dict[str, Any] = {"status": norm_status}
-        if reason is not None and str(reason).strip():
-            payload["resolution"] = str(reason).strip()
+        resolution = str(reason).strip() if reason is not None and str(reason).strip() else None
 
-        return await BackendHttpClient.patch(
-            f"/api/v1/tickets/{tid}/status",
-            token=token,
-            json_body=payload,
+        return await TicketRepository.update_ticket_status(
+            tid,
+            target_status=norm_status,
+            resolution=resolution,
+            org_id=ctx["org_id"],
+            can_update_status=can_update_status,
+            caller_customer_id=ctx.get("customer_id"),
         )
 
     # -----------------------------------------------------------------------
-    # Tool 5: add_internal_note -> POST /api/v1/tickets/{ticket_id}/notes
+    # Tool 5: add_internal_note
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -249,8 +243,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Add staff-only internal note via Backend POST /api/v1/tickets/{ticket_id}/notes."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Add staff-only internal note directly in PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -271,14 +265,15 @@ class TicketService:
         if not clean_note:
             return error_response("VALIDATION_ERROR", "Note body cannot be empty.")
 
-        return await BackendHttpClient.post(
-            f"/api/v1/tickets/{tid}/notes",
-            token=token,
-            json_body={"note": clean_note},
+        return await TicketRepository.add_internal_note(
+            tid,
+            note=clean_note,
+            org_id=ctx["org_id"],
+            author_id=ctx["user_id"],
         )
 
     # -----------------------------------------------------------------------
-    # Tool 6: issue_refund -> POST /api/v1/invoices/{invoice_id}/refund
+    # Tool 6: issue_refund
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -292,8 +287,8 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Execute refund via Backend POST /api/v1/invoices/{invoice_id}/refund."""
-        ctx, token, auth_err = await _resolve_caller_and_token(user_context, session_token)
+        """Execute refund atomically in PostgreSQL with SELECT ... FOR UPDATE & audit_logs."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
 
@@ -317,23 +312,20 @@ class TicketService:
         except (InvalidOperation, ValueError, TypeError):
             return error_response("VALIDATION_ERROR", "Invalid numeric amount.")
 
-        formatted_amount = f"{dec_amount.quantize(Decimal('0.01'))}"
-        payload: dict[str, Any] = {
-            "amount": formatted_amount,
-            "reason": reason.strip(),
-            "idempotency_key": idempotency_key.strip(),
-        }
-        if approval_token and str(approval_token).strip():
-            payload["approval_token"] = str(approval_token).strip()
+        clean_token = str(approval_token).strip() if approval_token and str(approval_token).strip() else None
 
-        return await BackendHttpClient.post(
-            f"/api/v1/invoices/{inv_id}/refund",
-            token=token,
-            json_body=payload,
+        return await TicketRepository.issue_refund(
+            inv_id,
+            amount=dec_amount,
+            reason=reason.strip(),
+            idempotency_key=idempotency_key.strip(),
+            approval_token=clean_token,
+            org_id=ctx["org_id"],
+            actor_id=ctx["user_id"],
         )
 
     # -----------------------------------------------------------------------
-    # Service Health Probes (Section 3.C)
+    # Service Health Probes
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -343,16 +335,16 @@ class TicketService:
 
     @classmethod
     async def check_readiness(cls) -> dict[str, Any]:
-        """Dependency readiness probe checking Backend `/health/ready`."""
-        return await BackendHttpClient.check_readiness()
+        """Dependency readiness probe verifying direct PostgreSQL connectivity."""
+        return await DatabaseManager.check_readiness()
 
     @classmethod
     async def check_health(cls) -> dict[str, Any]:
-        """Health probe reporting Backend REST connectivity."""
-        readiness = await BackendHttpClient.check_readiness()
+        """Health probe reporting direct PostgreSQL database connectivity."""
+        readiness = await DatabaseManager.check_readiness()
         is_ready = readiness.get("status") == "ready"
         return {
             "status": "available" if is_ready else "unavailable",
-            "backend": "connected" if is_ready else "unreachable",
+            "database": "connected" if is_ready else "unreachable",
             "version": "2.0.0",
         }

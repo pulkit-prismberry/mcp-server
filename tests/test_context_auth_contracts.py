@@ -13,14 +13,14 @@ from data.mock_identities import (
     CHARLIE_CONTEXT,
     DAVE_CONTEXT,
 )
+from db.connection import DatabaseManager
 from server import mcp
-from services.backend_client import BackendHttpClient
-from tests.mock_backend import (
+from tests.mock_db import (
     CHARLIE_INVOICE_ID,
     CHARLIE_TICKET_ID,
     DAVE_TICKET_ID,
     OTHER_ORG_A_TICKET_ID,
-    build_mock_transport,
+    build_mock_db,
 )
 from tools.tickets import (
     add_internal_note,
@@ -78,17 +78,17 @@ class TestToolSchemaCleanliness(unittest.IsolatedAsyncioTestCase):
 
 
 class TestContextMetadataAuthentication(unittest.IsolatedAsyncioTestCase):
-    """Verify metadata authentication through ctx, rejection of missing/invalid auth, and delegation."""
+    """Verify metadata authentication through ctx, rejection of missing/invalid auth, and direct DB execution."""
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
         self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_metadata_authentication_works_through_ctx_request_context_meta(self):
         """Point 3: Metadata auth works via FastMCP Context request_context.meta."""
@@ -102,10 +102,10 @@ class TestContextMetadataAuthentication(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["id"], CHARLIE_TICKET_ID)
 
-        # Verify BackendHttpClient forwarded the Bearer token in the Authorization header
-        ticket_reqs = [r for r in self.state.requests if f"/api/v1/tickets/{CHARLIE_TICKET_ID}" in r.url.path]
-        self.assertEqual(len(ticket_reqs), 1)
-        self.assertEqual(ticket_reqs[0].headers.get("authorization"), f"Bearer {self.charlie_token}")
+        # Verify direct PostgreSQL RLS context was applied
+        self.assertIn(CHARLIE_CONTEXT["org_id"], self.state.rls_org_history)
+        ticket_queries = [sql for sql, _ in self.state.executed_queries if "FROM tickets WHERE id = %s" in sql]
+        self.assertEqual(len(ticket_queries), 1)
 
     async def test_missing_authentication_is_rejected(self):
         """Point 4: Missing authentication (no ctx, or empty meta) is rejected with UNAUTHORIZED."""
@@ -137,14 +137,14 @@ class TestConcurrencyAndIsolation(unittest.IsolatedAsyncioTestCase):
     """Verify concurrent requests with different fake tokens remain isolated."""
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_concurrent_requests_with_different_fake_tokens_remain_isolated(self):
         """Point 6: 3 concurrent requests (Alice, Bob, Charlie) maintain strict per-request isolation."""
@@ -184,12 +184,12 @@ class TestContextVarLifecycleAndExceptions(unittest.IsolatedAsyncioTestCase):
     """Verify ContextVars reset cleanly even after tool exceptions or errors."""
 
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_contextvars_reset_after_successful_invocation(self):
         """Point 7a: ContextVars reset to None after normal execution."""
@@ -230,15 +230,15 @@ class TestRBACAndTenantIsolation(unittest.IsolatedAsyncioTestCase):
     """Verify Points 8 & 9: Existing Backend delegation, RBAC, and tenant isolation behavior remains intact."""
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.dave_token = generate_jwt(DAVE_CONTEXT, lean=True)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_cross_tenant_access_blocked(self):
         """Dave (Org B) cannot view Charlie's ticket (Org A)."""

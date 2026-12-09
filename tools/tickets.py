@@ -1,4 +1,4 @@
-"""The 6 Canonical MCP Tools delegating via REST to support_ai-backend (Contract v3.0 Locked)."""
+"""The 6 Canonical MCP Tools querying PostgreSQL directly (no Backend HTTP API)."""
 from typing import Annotated, Any, Optional, Union
 from mcp.server.fastmcp import Context
 from pydantic import Field
@@ -13,7 +13,7 @@ async def get_ticket_details(
     ticket_id: Annotated[Union[str, int], Field(description="Ticket unique identifier (UUID).")],
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Retrieve complete ticket details via Backend GET /api/v1/tickets/{ticket_id}."""
+    """Retrieve complete ticket details directly from PostgreSQL."""
     try:
         try:
             int_id = int(ticket_id)
@@ -37,7 +37,7 @@ async def search_tickets(
     offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Search tickets within caller scope via Backend GET /api/v1/tickets."""
+    """Search tickets within caller scope directly from PostgreSQL."""
     try:
         return await TicketService.search_tickets(
             query=query,
@@ -64,7 +64,7 @@ async def create_ticket(
     invoice_id: Annotated[Optional[str], Field(default=None, description="Deprecated compatibility field.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Create a new support ticket via Backend POST /api/v1/tickets."""
+    """Create a new support ticket directly in PostgreSQL."""
     try:
         ticket_title = (title or subject or "").strip()
         if len(ticket_title) < 3:
@@ -90,7 +90,7 @@ async def update_ticket_status(
     reason: Annotated[Optional[str], Field(default=None, description="Optional resolution/transition explanation.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Update ticket status via Backend PATCH /api/v1/tickets/{ticket_id}/status."""
+    """Update ticket status directly in PostgreSQL."""
     try:
         return await TicketService.update_ticket_status(
             ticket_id=ticket_id,
@@ -110,7 +110,7 @@ async def add_internal_note(
     note: Annotated[str, Field(min_length=1, max_length=10000, description="Internal staff-only note text.")],
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Add a staff-only internal note via Backend POST /api/v1/tickets/{ticket_id}/notes."""
+    """Add a staff-only internal note directly in PostgreSQL."""
     try:
         return await TicketService.add_internal_note(
             ticket_id=ticket_id,
@@ -132,7 +132,7 @@ async def issue_refund(
     approval_token: Annotated[Optional[str], Field(default=None, description="Admin approval token (required if amount > 100.00).")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Execute refund via Backend POST /api/v1/invoices/{invoice_id}/refund."""
+    """Execute refund atomically in PostgreSQL (`invoices` + `audit_logs`)."""
     try:
         return await TicketService.issue_refund(
             invoice_id=invoice_id,
@@ -146,7 +146,7 @@ async def issue_refund(
  
  
 async def check_health() -> dict[str, Any]:
-    """Service Health Probe reporting Backend REST connectivity."""
+    """Service Health Probe reporting direct PostgreSQL connectivity."""
     return await TicketService.check_health()
  
  
@@ -156,7 +156,7 @@ def check_liveness() -> dict[str, Any]:
  
  
 async def check_readiness() -> dict[str, Any]:
-    """Readiness probe verifying Backend `/health/ready`."""
+    """Readiness probe verifying direct PostgreSQL connectivity."""
     return await TicketService.check_readiness()
  
  

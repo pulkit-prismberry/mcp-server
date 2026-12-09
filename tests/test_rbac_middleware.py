@@ -3,10 +3,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT, DAVE_CONTEXT
+from db.connection import DatabaseManager
 from server import mcp
-from services.backend_client import BackendHttpClient
 from services.ticket_service import TicketService
-from tests.mock_backend import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, DAVE_TICKET_ID, build_mock_transport
+from tests.mock_db import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, DAVE_TICKET_ID, build_mock_db
 from tools.tickets import (
     add_internal_note,
     create_ticket,
@@ -31,11 +31,18 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
     }
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
+
+    def _business_queries(self) -> list[str]:
+        return [
+            sql
+            for sql, _ in self.state.executed_queries
+            if any(tbl in sql for tbl in ("FROM tickets", "INSERT INTO tickets", "UPDATE tickets", "INSERT INTO ticket_notes", "FROM invoices"))
+        ]
 
     async def test_issue_refund_blocked_for_non_org_admin_before_backend_http(self):
         for caller in (BOB_CONTEXT, CHARLIE_CONTEXT):
@@ -54,8 +61,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["error"]["details"]["required_permissions"], ["refund.issue"])
             self.assertEqual(res["error"]["details"]["role"], caller["role"])
 
-        business_calls = [r for r in self.state.requests if "/auth/me" not in r.url.path]
-        self.assertEqual(business_calls, [])
+        self.assertEqual(self._business_queries(), [])
 
     async def test_add_internal_note_blocked_for_end_customer_before_backend_http(self):
         charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
@@ -71,18 +77,17 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["error"]["details"]["required_permissions"], ["ticket.note:write"])
         self.assertEqual(res["error"]["details"]["role"], "End_Customer")
 
-        business_calls = [r for r in self.state.requests if "/auth/me" not in r.url.path]
-        self.assertEqual(business_calls, [])
+        self.assertEqual(self._business_queries(), [])
 
     async def test_all_ticket_tools_block_zero_permission_user_before_backend_http(self):
         no_perms_tok = generate_jwt(self.NO_PERMS_USER, lean=False)
         ctx = make_auth_context(no_perms_tok)
 
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             calls = [
                 ("get_ticket_details", await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)),
                 ("search_tickets", await search_tickets(query="billing", ctx=ctx)),
-                ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before Backend", ctx=ctx)),
+                ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before DB", ctx=ctx)),
                 ("update_ticket_status", await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=ctx)),
                 ("add_internal_note", await add_internal_note(CHARLIE_TICKET_ID, "note", ctx=ctx)),
                 ("issue_refund", await issue_refund(CHARLIE_INVOICE_ID, "10.00", "reason", "idemp-1234", ctx=ctx)),
@@ -93,7 +98,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["error"]["details"]["error_type"], "PermissionDenied")
             self.assertEqual(res["error"]["details"]["tool"], tool_name)
 
-        self.assertEqual(self.state.requests, [])
+        self.assertEqual(self.state.executed_queries, [])
 
     async def test_fastmcp_preserves_all_registered_tools_and_hides_ctx(self):
         tools = await mcp.list_tools()
@@ -124,11 +129,11 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
     """Verify OWASP LLM prompt-injection hardening: strip/ignore LLM-supplied org_id/user_id/user_context."""
 
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     def test_strip_untrusted_identity_fields(self):
         cleaned = strip_untrusted_identity_fields({
@@ -183,11 +188,11 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
     """Verify defense-in-depth RBAC in TicketService and reusable decorator options."""
 
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_service_layer_blocks_unauthorized_calls_before_backend_http(self):
         bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
@@ -224,8 +229,12 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(res_reopen["error"]["code"], "FORBIDDEN")
         self.assertEqual(res_reopen["error"]["details"]["error_type"], "PermissionDenied")
 
-        business_calls = [r for r in self.state.requests if "/auth/me" not in r.url.path]
-        self.assertEqual(business_calls, [])
+        business_queries = [
+            sql
+            for sql, _ in self.state.executed_queries
+            if any(tbl in sql for tbl in ("FROM tickets", "UPDATE tickets", "INSERT INTO ticket_notes", "FROM invoices"))
+        ]
+        self.assertEqual(business_queries, [])
 
     async def test_require_all_decorator_mode_and_empty_forward_token(self):
         self.assertIsNone(_resolve_forward_token({}, None))
@@ -256,7 +265,7 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
             "is_active": True,
         }
         vip_tok = generate_jwt(vip_customer, lean=False)
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             # create_ticket omits spoofed customer_id because caller lacks ticket.write:org
             res_create = await create_ticket(
                 title="VIP customer ticket",
@@ -277,25 +286,16 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(res_status["error"]["code"], "FORBIDDEN")
             self.assertEqual(res_status["error"]["details"]["error_type"], "PermissionDenied")
 
-        # 2. Role named 'End_Customer' that dynamically holds org/status perms is honored by permissions
-        elevated_role_user = {
-            "user_id": BOB_CONTEXT["user_id"],
-            "customer_id": None,
+        # 2. Role named 'End_Customer' in PostgreSQL that holds org/status perms is honored by permissions
+        self.state.roles["role-org-a-elevated-customer"] = {
+            "id": "role-org-a-elevated-customer",
             "org_id": BOB_CONTEXT["org_id"],
-            "role": "End_Customer",
+            "name": "End_Customer",
             "permissions": ["ticket.read:org", "ticket.write:org", "ticket.status:update"],
-            "is_active": True,
         }
-        elevated_tok = "elevated_opaque_tok"
-        self.state.opaque_tokens[elevated_tok] = elevated_role_user
-        with patch("utils.auth.settings", MagicMock(
-            VERIFY_TOKEN_MODE="remote",
-            BACKEND_URL="http://backend.local",
-            AUTH_ME_URL="",
-            AUTH_VERIFY_URL="",
-            VERIFY_TOKEN_TIMEOUT=5.0,
-            REQUIRE_AUTH_CONTEXT=True,
-        )):
+        self.state.users[BOB_CONTEXT["user_id"]]["role_id"] = "role-org-a-elevated-customer"
+        elevated_tok = generate_jwt(BOB_CONTEXT, lean=True)
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="database", REQUIRE_AUTH_CONTEXT=True)):
             res_staff_create = await create_ticket(
                 title="Delegated ticket",
                 description="Permitted via ticket.write:org regardless of role string.",

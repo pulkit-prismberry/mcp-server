@@ -1,22 +1,22 @@
-"""Unit tests for async REST TicketService backed by httpx.MockTransport."""
+"""Unit tests for direct PostgreSQL TicketService backed by MockPostgresDatabase."""
 import unittest
 from unittest.mock import MagicMock, patch
 
 from data.mock_identities import BOB_CONTEXT
-from services.backend_client import BackendHttpClient
+from db.connection import DatabaseManager
 from services.ticket_service import TicketService
-from tests.mock_backend import CHARLIE_TICKET_ID, build_mock_transport
+from tests.mock_db import CHARLIE_TICKET_ID, build_mock_db
 from utils.auth import generate_jwt
 
 
 class TestTicketService(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_get_existing(self):
         res = await TicketService.get_ticket(CHARLIE_TICKET_ID, session_token=self.bob_token)
@@ -29,7 +29,7 @@ class TestTicketService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_search_tickets_with_category(self):
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             res = await TicketService.search_tickets(category="billing", session_token=self.bob_token)
         self.assertTrue(res.get("success"))
         self.assertGreaterEqual(len(res["data"]), 1)

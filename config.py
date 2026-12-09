@@ -1,4 +1,4 @@
-"""Configuration settings for the MCP server and support_ai-backend HTTP integration."""
+"""Configuration settings for the MCP server and direct PostgreSQL execution."""
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,18 +23,17 @@ class Settings:
     MCP_HOST: str = os.getenv("MCP_HOST", "127.0.0.1")
     MCP_PORT: int = int(os.getenv("MCP_PORT", "8001"))
 
-    # Support AI Backend REST API Integration
-    BACKEND_URL: str = os.getenv("BACKEND_URL", "http://localhost:8000")
-    BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "10.0"))
+    # Direct PostgreSQL Database Integration (AWS RDS / Neon / Local PostgreSQL)
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
+    DB_SSL_MODE: str = os.getenv("DB_SSL_MODE", "")
+    DB_SSL_ROOT_CERT: str = os.getenv("DB_SSL_ROOT_CERT", "")
+    DB_CONNECT_TIMEOUT: float = float(os.getenv("DB_CONNECT_TIMEOUT", "10.0"))
 
-    # Contract v3.1 Section 2.C: User Context Resolution (GET /api/v1/auth/me)
-    AUTH_ME_URL: str = os.getenv("AUTH_ME_URL", "")
-    AUTH_VERIFY_URL: str = os.getenv("AUTH_VERIFY_URL", "")
+    # Token verification mode: 'auto' | 'database' | 'local' ('remote'/'db' map to 'database')
     VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()
-    VERIFY_TOKEN_TIMEOUT: float = float(os.getenv("VERIFY_TOKEN_TIMEOUT", "5.0"))
     REQUIRE_AUTH_CONTEXT: bool = os.getenv("REQUIRE_AUTH_CONTEXT", "true").lower() in ("true", "1", "yes")
 
-    # JWT Settings (aligned with support_ai-backend)
+    # JWT Settings (HS256 pinned)
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production-min-32-chars")
     JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
     JWT_ISSUER: str = os.getenv("JWT_ISSUER", "support-ai-backend")

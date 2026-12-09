@@ -1,4 +1,4 @@
-"""Unit tests for MCP-2.1: /api/v1/auth/me verification, strict enforcement, and Context injection."""
+"""Unit tests for direct PostgreSQL token resolution, strict enforcement, and Context injection."""
 import os
 from types import SimpleNamespace
 import unittest
@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 import httpx
 
 from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT
-from services.backend_client import BackendHttpClient
-from tests.mock_backend import CHARLIE_TICKET_ID, build_mock_transport
+from db.connection import DatabaseManager, DatabaseUnavailableError
+from tests.mock_db import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, build_mock_db
 from tools.tickets import (
     add_internal_note,
     create_ticket,
@@ -24,12 +24,20 @@ from utils.auth import (
     make_auth_context,
     resolve_auth_me,
     verify_session_token,
-    verify_token_via_backend,
+    verify_token_via_database,
+    verify_token_via_database_async,
 )
 
 
-class TestMCP21VerifyTokenStep1(unittest.TestCase):
-    """Tests for verify_token_via_backend and verify_session_token."""
+class TestMCP21VerifyTokenStep1(unittest.IsolatedAsyncioTestCase):
+    """Tests for verify_token_via_database and verify_session_token."""
+
+    def setUp(self) -> None:
+        factory, self.db_state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
+
+    def tearDown(self) -> None:
+        DatabaseManager.set_connection_factory(None)
 
     def test_verify_session_token_local_valid_lean_jwt(self):
         token = generate_jwt(ALICE_CONTEXT, lean=True)
@@ -64,119 +72,78 @@ class TestMCP21VerifyTokenStep1(unittest.TestCase):
             verify_session_token(token, mode="local")
         self.assertIn("disabled", err.exception.message.lower())
 
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_success_contract_v3_auth_me(self, mock_get):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "id": CHARLIE_CONTEXT["user_id"],
-            "user_id": CHARLIE_CONTEXT["user_id"],
-            "email": CHARLIE_CONTEXT["email"],
-            "full_name": CHARLIE_CONTEXT["full_name"],
-            "org_id": CHARLIE_CONTEXT["org_id"],
-            "customer_id": CHARLIE_CONTEXT["customer_id"],
-            "role": "End_Customer",
-            "permissions": ["ticket.read:own", "ticket.write:own"],
-            "authorized_kb_tiers": ["public"],
-        }
-        mock_get.return_value = mock_resp
+    async def test_verify_token_via_database_success_resolves_rls_role_permissions(self):
+        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        ctx = await verify_token_via_database_async(f"Bearer {token}")
 
-        ctx = verify_token_via_backend("sample_token", verify_url="http://backend.local/api/v1/auth/me")
         self.assertEqual(ctx["id"], CHARLIE_CONTEXT["user_id"])
         self.assertEqual(ctx["user_id"], CHARLIE_CONTEXT["user_id"])
         self.assertEqual(ctx["org_id"], CHARLIE_CONTEXT["org_id"])
         self.assertEqual(ctx["role"], "End_Customer")
         self.assertEqual(ctx["customer_id"], CHARLIE_CONTEXT["customer_id"])
-        mock_get.assert_called_once()
+        self.assertIn("ticket.read:own", ctx["permissions"])
+        self.assertIn(CHARLIE_CONTEXT["org_id"], self.db_state.rls_org_history)
 
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_defaults_to_api_v1_auth_me(self, mock_get):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "id": ALICE_CONTEXT["user_id"],
-            "user_id": ALICE_CONTEXT["user_id"],
-            "org_id": ALICE_CONTEXT["org_id"],
-            "role": "Org_Admin",
-            "permissions": ["*"],
-        }
-        mock_get.return_value = mock_resp
-
-        with patch("utils.auth.settings", MagicMock(BACKEND_URL="http://backend.local", AUTH_ME_URL="", AUTH_VERIFY_URL="", VERIFY_TOKEN_TIMEOUT=5.0)):
-            ctx = verify_token_via_backend("sample_token")
-
-        self.assertEqual(ctx["id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(ctx["user_id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(mock_get.call_args.args[0], "http://backend.local/api/v1/auth/me")
-
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_rejects_mismatched_id_and_user_id(self, mock_get):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "id": ALICE_CONTEXT["user_id"],
-            "user_id": BOB_CONTEXT["user_id"],
-            "org_id": ALICE_CONTEXT["org_id"],
-            "role": "Org_Admin",
-        }
-        mock_get.return_value = mock_resp
+    async def test_verify_token_via_database_rejects_disabled_db_user(self):
+        self.db_state.users[CHARLIE_CONTEXT["user_id"]]["is_active"] = False
+        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
 
         with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("tampered_token", verify_url="http://backend.local/api/v1/auth/me")
+            await verify_token_via_database_async(token)
+        self.assertEqual(err.exception.code, "UNAUTHORIZED")
+        self.assertIn("disabled", err.exception.message.lower())
+
+    async def test_verify_token_via_database_rejects_unknown_db_user(self):
+        ghost = dict(ALICE_CONTEXT, user_id="99999999-9999-9999-9999-999999999999")
+        token = generate_jwt(ghost, lean=True)
+
+        with self.assertRaises(AuthVerificationError) as err:
+            await verify_token_via_database_async(token)
         self.assertEqual(err.exception.code, "UNAUTHORIZED")
 
-    def test_user_cache_key_format_matches_contract_v3_1(self):
+    async def test_verify_token_via_database_unreachable_raises_503(self):
+        def failing_factory():
+            raise DatabaseUnavailableError("Database connection failed: Connection refused")
+
+        DatabaseManager.set_connection_factory(failing_factory)
+        token = generate_jwt(ALICE_CONTEXT, lean=True)
+        with self.assertRaises(AuthVerificationError) as err:
+            await verify_token_via_database_async(token)
+        self.assertEqual(err.exception.code, "SERVICE_UNAVAILABLE")
+
+    def test_verify_token_via_database_sync_wrapper(self):
+        token = generate_jwt(ALICE_CONTEXT, lean=True)
+        expected = dict(ALICE_CONTEXT, id=ALICE_CONTEXT["user_id"])
+
+        def fake_run(coro):
+            coro.close()
+            return expected
+
+        with patch("utils.auth.asyncio.run", side_effect=fake_run):
+            ctx = verify_token_via_database(token)
+        self.assertEqual(ctx["user_id"], ALICE_CONTEXT["user_id"])
+
+    def test_user_cache_key_format_and_resolve_auth_me_schema(self):
         cache_key = get_user_cache_key(ALICE_CONTEXT["user_id"])
         self.assertEqual(cache_key, f"cache:user:{ALICE_CONTEXT['user_id']}")
         self.assertNotEqual(cache_key, f"user:{ALICE_CONTEXT['user_id']}:context")
 
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             status_code, me_data = resolve_auth_me("bob")
         self.assertEqual(status_code, 200)
         self.assertEqual(me_data["id"], BOB_CONTEXT["user_id"])
         self.assertEqual(me_data["user_id"], BOB_CONTEXT["user_id"])
-
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_401_rejected(self, mock_get):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 401
-        mock_resp.json.return_value = {"error": {"code": "UNAUTHORIZED", "message": "Account is disabled", "details": None}}
-        mock_get.return_value = mock_resp
-
-        with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("revoked_token", verify_url="http://backend.local/api/v1/auth/me")
-        self.assertEqual(err.exception.code, "UNAUTHORIZED")
-        self.assertIn("disabled", err.exception.message.lower())
-
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_missing_claims_rejected(self, mock_get):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {"id": "u1"}
-        mock_get.return_value = mock_resp
-
-        with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("incomplete_token", verify_url="http://backend.local/api/v1/auth/me")
-        self.assertEqual(err.exception.code, "UNAUTHORIZED")
-
-    @patch("utils.auth.httpx.get")
-    def test_verify_token_via_backend_unreachable_raises_503(self, mock_get):
-        mock_get.side_effect = httpx.ConnectError("Connection refused")
-
-        with self.assertRaises(AuthVerificationError) as err:
-            verify_token_via_backend("any_token", verify_url="http://backend.local/api/v1/auth/me")
-        self.assertEqual(err.exception.code, "SERVICE_UNAVAILABLE")
 
 
 class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
     """Tests for Step 2: Every canonical MCP tool requires verified session context."""
 
     def setUp(self) -> None:
-        transport, self.backend_state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.db_state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_all_6_tools_reject_missing_auth_with_401(self):
         calls = [
@@ -185,7 +152,7 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
             await create_ticket(title="No Auth Ticket", description="Should fail with 401."),
             await update_ticket_status(CHARLIE_TICKET_ID, "in_progress"),
             await add_internal_note(CHARLIE_TICKET_ID, "No auth note"),
-            await issue_refund("3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f", "10.00", "No auth refund", "idemp_no_auth"),
+            await issue_refund(CHARLIE_INVOICE_ID, "10.00", "No auth refund", "idemp_no_auth"),
         ]
         for res in calls:
             self.assertFalse(res["success"])
@@ -207,71 +174,39 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
 
     async def test_valid_session_token_local_jwt_succeeds(self):
         token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
             res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context(token))
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
 
-    async def test_tool_invocation_uses_remote_verify_token_when_configured(self):
-        self.backend_state.opaque_tokens["opaque_agent_session_token"] = dict(CHARLIE_CONTEXT)
-        with patch("utils.auth.settings", MagicMock(
-            VERIFY_TOKEN_MODE="remote",
-            BACKEND_URL="http://backend.local",
-            AUTH_ME_URL="",
-            AUTH_VERIFY_URL="",
-            VERIFY_TOKEN_TIMEOUT=5.0,
-            REQUIRE_AUTH_CONTEXT=True,
-        )):
-            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("opaque_agent_session_token"))
-        self.assertTrue(res["success"])
-        self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
-        paths = [req.url.path for req in self.backend_state.requests]
-        self.assertIn("/api/v1/auth/me", paths)
-        self.assertIn(f"/api/v1/tickets/{CHARLIE_TICKET_ID}", paths)
-
-    async def test_role_edit_via_roles_endpoint_invalidates_cache_user_key(self):
-        alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
+    async def test_tool_invocation_resolves_live_db_permissions_on_change(self):
         bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        bob_cache_key = get_user_cache_key(BOB_CONTEXT["user_id"])
 
-        # 1. Initial call resolves Bob via GET /api/v1/auth/me and caches under `cache:user:{user_id}`
+        # 1. Initially Bob lacks refund.issue in DB role_permissions
         res_denied = await issue_refund(
-            "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
+            CHARLIE_INVOICE_ID,
             "25.00",
-            "Before role permission grant",
-            "idemp-cache-before",
+            "Before DB permission grant",
+            "idemp-db-perm-before",
             ctx=make_auth_context(bob_tok),
         )
         self.assertFalse(res_denied["success"])
         self.assertEqual(res_denied["error"]["code"], "FORBIDDEN")
-        self.assertIn(bob_cache_key, self.backend_state.user_context_cache)
-        self.assertEqual(self.backend_state.user_context_cache[bob_cache_key]["user_id"], BOB_CONTEXT["user_id"])
-        self.assertEqual(self.backend_state.user_context_cache[bob_cache_key]["id"], BOB_CONTEXT["user_id"])
 
-        # 2. Admin edits Bob's role via /api/v1/roles/{role_id} -> triggers immediate Redis key deletion
-        grant_res = await BackendHttpClient.patch(
-            "/api/v1/roles/role-org-a-agent",
-            token=alice_tok,
-            json_body={"permissions": [*BOB_CONTEXT["permissions"], "refund.issue"]},
-        )
-        self.assertTrue(grant_res["success"])
-        self.assertIn(bob_cache_key, grant_res["data"]["invalidated_cache_keys"])
-        self.assertNotIn(bob_cache_key, self.backend_state.user_context_cache)
-
-        # 3. Next MCP call fetches fresh /api/v1/auth/me context with zero lag and succeeds
+        # 2. Update role permissions directly in DB -> takes effect immediately on next tool call
+        self.db_state.roles["role-org-a-agent"]["permissions"].append("refund.issue")
         res_allowed = await issue_refund(
-            "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
+            CHARLIE_INVOICE_ID,
             "25.00",
-            "After role permission grant",
-            "idemp-cache-after",
+            "After DB permission grant",
+            "idemp-db-perm-after",
             ctx=make_auth_context(bob_tok),
         )
         self.assertTrue(res_allowed["success"])
-        self.assertIn(bob_cache_key, self.backend_state.user_context_cache)
-        self.assertIn("refund.issue", self.backend_state.user_context_cache[bob_cache_key]["permissions"])
+        self.assertEqual(res_allowed["data"]["refunded_amount"], "25.00")
 
-    async def test_remote_mode_rejects_user_context_alias_without_token(self):
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="remote", AUTH_ME_URL="", AUTH_VERIFY_URL="", REQUIRE_AUTH_CONTEXT=True)):
+    async def test_database_mode_rejects_user_context_alias_without_token(self):
+        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="database", REQUIRE_AUTH_CONTEXT=True)):
             res = await get_ticket_details(CHARLIE_TICKET_ID, user_context="alice")
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
@@ -281,11 +216,11 @@ class TestMCP21ContextInjectionStep3(unittest.IsolatedAsyncioTestCase):
     """Tests for Step 3: Agent session token injection via FastMCP Context / headers / env."""
 
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_extract_token_from_mcp_meta_dict(self):
         token = generate_jwt(CHARLIE_CONTEXT, lean=True)

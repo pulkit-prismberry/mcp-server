@@ -1,5 +1,4 @@
-# Runs mcp-server connected to support_ai-backend via REST APIs.
-# Start support_ai-backend first: `cd ../support_ai-backend && docker compose up -d`
+# Runs mcp-server connected directly to PostgreSQL (AWS RDS / Neon / local).
 
 services:
   mcp-server:
@@ -10,21 +9,13 @@ services:
     stdin_open: true
     tty: false
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
       - MCP_SERVER_NAME=Multi-Tenant Support AI
-      - BACKEND_URL=http://backend:8000
-      - BACKEND_TIMEOUT=10.0
-      - VERIFY_TOKEN_MODE=remote
-      - VERIFY_TOKEN_TIMEOUT=5.0
+      - VERIFY_TOKEN_MODE=database
       - REQUIRE_AUTH_CONTEXT=true
       - JWT_SECRET_KEY=dev-secret-key-change-in-production-min-32-chars
       - JWT_ALGORITHM=HS256
       - JWT_ISSUER=support-ai-backend
       - JWT_AUDIENCE=support-ai-services
-    networks:
-      - support_ai_network
-
-networks:
-  support_ai_network:
-    name: support_ai-backend_default
-    external: true

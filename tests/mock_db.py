@@ -1,0 +1,543 @@
+"""In-memory async PostgreSQL simulator for offline MCP unit & contract tests."""
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import re
+from typing import Any, Optional
+import uuid
+
+from data.mock_identities import (
+    ALICE_CONTEXT,
+    BOB_CONTEXT,
+    CHARLIE_CONTEXT,
+    DAVE_CONTEXT,
+)
+
+ORG_A_ID = ALICE_CONTEXT["org_id"]
+ORG_B_ID = DAVE_CONTEXT["org_id"]
+CHARLIE_CUSTOMER_ID = CHARLIE_CONTEXT["customer_id"]
+OTHER_ORG_A_CUSTOMER_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+ORG_B_CUSTOMER_ID = "eeeeeee2-2222-2222-2222-222222222222"
+
+CHARLIE_TICKET_ID = "769a2504-7c6c-5950-88f9-6382cfeafd12"
+OTHER_ORG_A_TICKET_ID = "33bf10d3-0d0a-566e-b08c-73698f084744"
+DAVE_TICKET_ID = "ddddddd3-3333-3333-3333-333333333333"
+
+CHARLIE_INVOICE_ID = "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"
+EVE_INVOICE_ID = "586d03f0-d8ff-5065-880e-f9be808a4cbd"
+
+
+class MockPostgresState:
+    """Isolated in-memory database state mirroring support_ai_db schema + RLS policies."""
+
+    def __init__(self) -> None:
+        now = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
+        self.executed_queries: list[tuple[str, tuple[Any, ...]]] = []
+        self.rls_org_history: list[str] = []
+
+        self.roles: dict[str, dict[str, Any]] = {
+            "role-org-a-admin": {
+                "id": "role-org-a-admin",
+                "org_id": ORG_A_ID,
+                "name": "Org_Admin",
+                "permissions": list(ALICE_CONTEXT["permissions"]),
+            },
+            "role-org-a-agent": {
+                "id": "role-org-a-agent",
+                "org_id": ORG_A_ID,
+                "name": "Support_Agent",
+                "permissions": list(BOB_CONTEXT["permissions"]),
+            },
+            "role-org-a-customer": {
+                "id": "role-org-a-customer",
+                "org_id": ORG_A_ID,
+                "name": "End_Customer",
+                "permissions": list(CHARLIE_CONTEXT["permissions"]),
+            },
+            "role-org-b-admin": {
+                "id": "role-org-b-admin",
+                "org_id": ORG_B_ID,
+                "name": "Org_Admin",
+                "permissions": list(DAVE_CONTEXT["permissions"]),
+            },
+        }
+
+        self.users: dict[str, dict[str, Any]] = {
+            ALICE_CONTEXT["user_id"]: {
+                "id": ALICE_CONTEXT["user_id"],
+                "org_id": ORG_A_ID,
+                "role_id": "role-org-a-admin",
+                "email": ALICE_CONTEXT["email"],
+                "full_name": ALICE_CONTEXT["full_name"],
+                "is_active": True,
+            },
+            BOB_CONTEXT["user_id"]: {
+                "id": BOB_CONTEXT["user_id"],
+                "org_id": ORG_A_ID,
+                "role_id": "role-org-a-agent",
+                "email": BOB_CONTEXT["email"],
+                "full_name": BOB_CONTEXT["full_name"],
+                "is_active": True,
+            },
+            CHARLIE_CONTEXT["user_id"]: {
+                "id": CHARLIE_CONTEXT["user_id"],
+                "org_id": ORG_A_ID,
+                "role_id": "role-org-a-customer",
+                "email": CHARLIE_CONTEXT["email"],
+                "full_name": CHARLIE_CONTEXT["full_name"],
+                "is_active": True,
+            },
+            DAVE_CONTEXT["user_id"]: {
+                "id": DAVE_CONTEXT["user_id"],
+                "org_id": ORG_B_ID,
+                "role_id": "role-org-b-admin",
+                "email": DAVE_CONTEXT["email"],
+                "full_name": DAVE_CONTEXT["full_name"],
+                "is_active": True,
+            },
+        }
+
+        self.customers: dict[str, dict[str, Any]] = {
+            CHARLIE_CUSTOMER_ID: {
+                "id": CHARLIE_CUSTOMER_ID,
+                "org_id": ORG_A_ID,
+                "user_id": CHARLIE_CONTEXT["user_id"],
+            },
+            OTHER_ORG_A_CUSTOMER_ID: {
+                "id": OTHER_ORG_A_CUSTOMER_ID,
+                "org_id": ORG_A_ID,
+                "user_id": None,
+            },
+            ORG_B_CUSTOMER_ID: {
+                "id": ORG_B_CUSTOMER_ID,
+                "org_id": ORG_B_ID,
+                "user_id": None,
+            },
+        }
+
+        self.tickets: dict[str, dict[str, Any]] = {
+            CHARLIE_TICKET_ID: {
+                "id": CHARLIE_TICKET_ID,
+                "org_id": ORG_A_ID,
+                "customer_id": CHARLIE_CUSTOMER_ID,
+                "assigned_agent_id": BOB_CONTEXT["user_id"],
+                "title": "Refund request for AI Assistant Copilot annual subscription",
+                "description": "Subscription renewal overcharge on annual Copilot billing.",
+                "status": "open",
+                "priority": "high",
+                "category": "billing",
+                "channel": "web",
+                "product_name": "AI Assistant Copilot",
+                "csat_rating": None,
+                "resolution": None,
+                "first_response_at": None,
+                "resolved_at": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+            OTHER_ORG_A_TICKET_ID: {
+                "id": OTHER_ORG_A_TICKET_ID,
+                "org_id": ORG_A_ID,
+                "customer_id": OTHER_ORG_A_CUSTOMER_ID,
+                "assigned_agent_id": None,
+                "title": "SSO authentication failure",
+                "description": "Internal identity provider SAML authentication failure.",
+                "status": "in_progress",
+                "priority": "urgent",
+                "category": "technical",
+                "channel": "email",
+                "product_name": "API Gateway Pro",
+                "csat_rating": None,
+                "resolution": None,
+                "first_response_at": None,
+                "resolved_at": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+            DAVE_TICKET_ID: {
+                "id": DAVE_TICKET_ID,
+                "org_id": ORG_B_ID,
+                "customer_id": ORG_B_CUSTOMER_ID,
+                "assigned_agent_id": None,
+                "title": "Org B Confidential Database Outage",
+                "description": "Org B internal database connectivity interrupted.",
+                "status": "open",
+                "priority": "urgent",
+                "category": "technical",
+                "channel": "chat",
+                "product_name": "Database Cluster",
+                "csat_rating": None,
+                "resolution": None,
+                "first_response_at": None,
+                "resolved_at": None,
+                "created_at": now,
+                "updated_at": now,
+            },
+        }
+
+        self.invoices: dict[str, dict[str, Any]] = {
+            CHARLIE_INVOICE_ID: {
+                "id": CHARLIE_INVOICE_ID,
+                "org_id": ORG_A_ID,
+                "customer_id": CHARLIE_CUSTOMER_ID,
+                "amount": Decimal("500.00"),
+                "refunded_amount": Decimal("0.00"),
+                "status": "paid",
+                "updated_at": now,
+            },
+            EVE_INVOICE_ID: {
+                "id": EVE_INVOICE_ID,
+                "org_id": ORG_B_ID,
+                "customer_id": ORG_B_CUSTOMER_ID,
+                "amount": Decimal("300.00"),
+                "refunded_amount": Decimal("0.00"),
+                "status": "paid",
+                "updated_at": now,
+            },
+        }
+
+        self.notes: list[dict[str, Any]] = []
+        self.audit_logs: list[dict[str, Any]] = []
+
+
+class _MockTransaction:
+    def __init__(self, conn: MockAsyncConnection) -> None:
+        self._conn = conn
+        self._snapshot: Optional[dict[str, Any]] = None
+
+    async def __aenter__(self) -> _MockTransaction:
+        st = self._conn.state
+        self._snapshot = {
+            "tickets": copy.deepcopy(st.tickets),
+            "invoices": copy.deepcopy(st.invoices),
+            "notes": copy.deepcopy(st.notes),
+            "audit_logs": copy.deepcopy(st.audit_logs),
+        }
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None and self._snapshot is not None:
+            st = self._conn.state
+            st.tickets = self._snapshot["tickets"]
+            st.invoices = self._snapshot["invoices"]
+            st.notes = self._snapshot["notes"]
+            st.audit_logs = self._snapshot["audit_logs"]
+        self._conn.rls_org_id = None
+
+
+class _MockCursor:
+    def __init__(self, conn: MockAsyncConnection) -> None:
+        self._conn = conn
+        self._rows: list[dict[str, Any]] = []
+        self._idx = 0
+
+    async def __aenter__(self) -> _MockCursor:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    async def fetchone(self) -> Optional[dict[str, Any]]:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return dict(row)
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        rows = [dict(r) for r in self._rows[self._idx :]]
+        self._idx = len(self._rows)
+        return rows
+
+    async def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        st = self._conn.state
+        norm_sql = " ".join(sql.split())
+        st.executed_queries.append((norm_sql, tuple(params or ())))
+        self._rows = []
+        self._idx = 0
+
+        if norm_sql == "SELECT 1 AS ok":
+            self._rows = [{"ok": 1}]
+            return
+
+        if norm_sql.startswith("SELECT set_config('app.current_org_id'"):
+            self._conn.rls_org_id = str(params[0]) if params else None
+            if self._conn.rls_org_id:
+                st.rls_org_history.append(self._conn.rls_org_id)
+            self._rows = [{"set_config": self._conn.rls_org_id}]
+            return
+
+        # Auth queries
+        if "FROM users WHERE id = %s" in norm_sql:
+            uid = str(params[0])
+            user = st.users.get(uid)
+            self._rows = [dict(user)] if user else []
+            return
+
+        if "FROM roles WHERE id = %s" in norm_sql:
+            rid = str(params[0])
+            role = st.roles.get(rid)
+            if role and (self._conn.rls_org_id is None or role["org_id"] == self._conn.rls_org_id):
+                self._rows = [{"id": role["id"], "name": role["name"]}]
+            return
+
+        if "FROM role_permissions rp JOIN permissions p" in norm_sql:
+            rid = str(params[0])
+            role = st.roles.get(rid)
+            if role and (self._conn.rls_org_id is None or role["org_id"] == self._conn.rls_org_id):
+                self._rows = [{"slug": s} for s in role["permissions"]]
+            return
+
+        if "FROM customers WHERE user_id = %s AND org_id = %s" in norm_sql:
+            uid, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            for c in st.customers.values():
+                if c.get("user_id") == uid and c["org_id"] == oid:
+                    self._rows = [{"id": c["id"]}]
+                    return
+            return
+
+        if "FROM customers WHERE id = %s AND org_id = %s" in norm_sql:
+            cid, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            c = st.customers.get(cid)
+            if c and c["org_id"] == oid:
+                self._rows = [{"id": c["id"]}]
+            return
+
+        # Tickets queries
+        if "SELECT id FROM tickets WHERE id = %s AND org_id = %s" in norm_sql:
+            tid, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(tid)
+            if t and t["org_id"] == oid:
+                self._rows = [{"id": t["id"]}]
+            return
+
+        if "FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s" in norm_sql:
+            tid, oid, cid = str(params[0]), str(params[1]), str(params[2])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(tid)
+            if t and t["org_id"] == oid and t["customer_id"] == cid:
+                self._rows = [dict(t)]
+            return
+
+        if "FROM tickets WHERE id = %s AND org_id = %s" in norm_sql:
+            tid, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(tid)
+            if t and t["org_id"] == oid:
+                self._rows = [dict(t)]
+            return
+
+        if "FROM tickets WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+            idx = 0
+            oid = str(params[idx]); idx += 1
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            cust_filter = None
+            if "customer_id = %s" in norm_sql:
+                cust_filter = str(params[idx]); idx += 1
+            status_filter = None
+            if "LOWER(status) = %s" in norm_sql:
+                status_filter = str(params[idx]).lower(); idx += 1
+            priority_filter = None
+            if "LOWER(priority) = %s" in norm_sql:
+                priority_filter = str(params[idx]).lower(); idx += 1
+            category_filter = None
+            if "LOWER(category) = %s" in norm_sql:
+                category_filter = str(params[idx]).lower(); idx += 1
+            query_term = None
+            if "(title ILIKE %s OR description ILIKE %s)" in norm_sql:
+                raw_pat = str(params[idx])
+                idx += 2
+                query_term = raw_pat.strip("%").lower()
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx])
+
+            matches = []
+            for t in st.tickets.values():
+                if t["org_id"] != oid:
+                    continue
+                if cust_filter is not None and t["customer_id"] != cust_filter:
+                    continue
+                if status_filter is not None and t["status"].lower() != status_filter:
+                    continue
+                if priority_filter is not None and t["priority"].lower() != priority_filter:
+                    continue
+                if category_filter is not None and t["category"].lower() != category_filter:
+                    continue
+                if query_term is not None:
+                    if query_term not in t["title"].lower() and query_term not in t["description"].lower():
+                        continue
+                matches.append(dict(t))
+            matches.sort(key=lambda r: r["created_at"], reverse=True)
+            self._rows = matches[offset : offset + limit]
+            return
+
+        if norm_sql.startswith("INSERT INTO tickets "):
+            new_id, oid, cid, title, desc, cat, prio, channel, prod = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                raise RuntimeError("RLS violation on tickets insert")
+            now = datetime.now(timezone.utc)
+            ticket = {
+                "id": str(new_id),
+                "org_id": str(oid),
+                "customer_id": str(cid),
+                "assigned_agent_id": None,
+                "title": title,
+                "description": desc,
+                "status": "open",
+                "priority": prio,
+                "category": cat,
+                "channel": channel,
+                "product_name": prod,
+                "csat_rating": None,
+                "resolution": None,
+                "first_response_at": None,
+                "resolved_at": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            st.tickets[ticket["id"]] = ticket
+            self._rows = [dict(ticket)]
+            return
+
+        if norm_sql.startswith("UPDATE tickets SET status = %s"):
+            target_status, resolution, _target_again, tid, oid = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(str(tid))
+            if t and t["org_id"] == str(oid):
+                now = datetime.now(timezone.utc)
+                t["status"] = target_status
+                if resolution is not None:
+                    t["resolution"] = resolution
+                if target_status == "resolved" and t["resolved_at"] is None:
+                    t["resolved_at"] = now
+                t["updated_at"] = now
+                self._rows = [dict(t)]
+            return
+
+        if norm_sql.startswith("INSERT INTO ticket_notes "):
+            note_id, oid, tid, author_id, note_text = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                raise RuntimeError("RLS violation on ticket_notes insert")
+            now = datetime.now(timezone.utc)
+            rec = {
+                "id": str(note_id),
+                "ticket_id": str(tid),
+                "org_id": str(oid),
+                "author_id": str(author_id),
+                "note": note_text,
+                "created_at": now,
+            }
+            st.notes.append(rec)
+            self._rows = [dict(rec)]
+            return
+
+        # Audit log idempotency / approval replay checks
+        if "FROM audit_logs" in norm_sql and "details->>'idempotency_key' = %s" in norm_sql:
+            oid, idemp = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            for entry in st.audit_logs:
+                if (
+                    entry["org_id"] == oid
+                    and entry["action"] == "refund.issue"
+                    and (entry.get("details") or {}).get("idempotency_key") == idemp
+                ):
+                    self._rows = [dict(entry)]
+                    return
+            return
+
+        if "FROM audit_logs" in norm_sql and "details->>'approval_signature' = %s" in norm_sql:
+            oid, sig = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            for entry in st.audit_logs:
+                if (
+                    entry["org_id"] == oid
+                    and entry["action"] == "refund.issue"
+                    and (entry.get("details") or {}).get("approval_signature") == sig
+                ):
+                    self._rows = [{"id": entry["id"]}]
+                    return
+            return
+
+        # Invoices queries
+        if "FROM invoices WHERE id = %s AND org_id = %s" in norm_sql:
+            inv_id, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            inv = st.invoices.get(inv_id)
+            if inv and inv["org_id"] == oid:
+                self._rows = [dict(inv)]
+            return
+
+        if norm_sql.startswith("UPDATE invoices SET refunded_amount = %s"):
+            new_ref, new_status, inv_id, oid = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            inv = st.invoices.get(str(inv_id))
+            if inv and inv["org_id"] == str(oid):
+                inv["refunded_amount"] = Decimal(str(new_ref))
+                inv["status"] = new_status
+                inv["updated_at"] = datetime.now(timezone.utc)
+            return
+
+        if norm_sql.startswith("INSERT INTO audit_logs "):
+            audit_id, oid, actor_id, inv_id, details_json = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                raise RuntimeError("RLS violation on audit_logs insert")
+            details = json.loads(details_json) if isinstance(details_json, str) else dict(details_json)
+            entry = {
+                "id": str(audit_id),
+                "org_id": str(oid),
+                "actor_id": str(actor_id),
+                "action": "refund.issue",
+                "resource_type": "invoices",
+                "resource_id": str(inv_id),
+                "details": details,
+                "created_at": datetime.now(timezone.utc),
+            }
+            st.audit_logs.append(entry)
+            return
+
+        raise NotImplementedError(f"Unhandled mock SQL: {norm_sql}")
+
+
+class MockAsyncConnection:
+    def __init__(self, state: MockPostgresState) -> None:
+        self.state = state
+        self.rls_org_id: Optional[str] = None
+
+    async def __aenter__(self) -> MockAsyncConnection:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    def transaction(self) -> _MockTransaction:
+        return _MockTransaction(self)
+
+    def cursor(self) -> _MockCursor:
+        return _MockCursor(self)
+
+
+def build_mock_db(state: Optional[MockPostgresState] = None) -> tuple[Any, MockPostgresState]:
+    """Create a connection factory backed by an isolated in-memory MockPostgresState."""
+    st = state or MockPostgresState()
+
+    def factory() -> MockAsyncConnection:
+        return MockAsyncConnection(st)
+
+    return factory, st

@@ -1,16 +1,20 @@
 """Authentication utilities, deterministic test identities, and zero-trust token helpers (Contract v3.1 Locked)."""
 from collections.abc import Mapping
 from contextvars import ContextVar
+import asyncio
 import hashlib
 import hmac
 import os
 import time
 from typing import Any, Optional
-import httpx
+import uuid
 import jwt
+import psycopg
+from psycopg.rows import dict_row
 
 from config import settings
 from data.mock_identities import BOB_CONTEXT, IDENTITIES, IDENTITIES_BY_USER_ID
+from db.connection import DatabaseManager, DatabaseUnavailableError, build_conninfo
 
 _REQUEST_VERIFIED_CTX: ContextVar[Optional[dict[str, Any]]] = ContextVar(
     "_REQUEST_VERIFIED_CTX",
@@ -336,122 +340,213 @@ def _validate_verified_context(ctx: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _parse_auth_me_response(response: httpx.Response) -> dict[str, Any]:
-    """Validate and normalize HTTP response from GET /api/v1/auth/me."""
-    if response.status_code in (401, 403):
-        try:
-            err_body = response.json()
-            msg = (
-                err_body.get("error", {}).get("message")
-                or err_body.get("detail")
-                or "Invalid or expired session token."
-            )
-        except Exception:
-            msg = "Invalid or expired session token."
-        raise AuthVerificationError(msg, code="UNAUTHORIZED")
+def _resolve_kb_tiers(permissions: list[str]) -> list[str]:
+    """Compute authorized KB tiers from canonical permissions."""
+    if "*" in permissions:
+        return ["public", "internal_staff", "admin_only"]
+    tiers: list[str] = []
+    if "kb.read:public" in permissions:
+        tiers.append("public")
+    if "kb.read:internal_staff" in permissions:
+        tiers.append("internal_staff")
+    if "kb.read:admin_only" in permissions:
+        tiers.append("admin_only")
+    return tiers or ["public"]
 
-    if response.status_code != 200:
-        raise AuthVerificationError(
-            f"GET /api/v1/auth/me failed with status {response.status_code}.",
-            code="UNAUTHORIZED",
-        )
 
+def _is_database_auth_mode(mode: Optional[str] = None) -> bool:
+    """Return True when auth should resolve Lean JWTs directly from PostgreSQL."""
+    resolved = (mode or settings.VERIFY_TOKEN_MODE or "auto").strip().lower()
+    if resolved in ("database", "db", "remote"):
+        return True
+    if resolved == "local":
+        return False
+    return DatabaseManager.is_configured()
+
+
+def _decode_lean_jwt_user_id(raw_token: str) -> str:
+    """Decode pinned HS256 JWT and extract validated UUID user_id claim."""
     try:
-        data = response.json()
+        payload = decode_raw_jwt_claims(raw_token)
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthVerificationError("Session token has expired.", code="UNAUTHORIZED") from exc
     except Exception as exc:
-        raise AuthVerificationError("Malformed JSON from GET /api/v1/auth/me.") from exc
+        raise AuthVerificationError(f"Invalid session token: {exc}", code="UNAUTHORIZED") from exc
 
-    if isinstance(data, dict):
-        if isinstance(data.get("data"), dict):
-            data = data["data"]
-        elif isinstance(data.get("user"), dict):
-            data = data["user"]
+    raw_uid = payload.get("user_id") or payload.get("sub")
+    if not raw_uid:
+        raise AuthVerificationError("Token missing user identity claim.", code="UNAUTHORIZED")
+    try:
+        return str(uuid.UUID(str(raw_uid)))
+    except ValueError as exc:
+        raise AuthVerificationError("Token contains malformed user identifier.", code="UNAUTHORIZED") from exc
 
-    return _validate_verified_context(data)
 
+async def verify_token_via_database_async(token: str) -> dict[str, Any]:
+    """Resolve and verify caller context directly from PostgreSQL (users/roles/permissions/customers)."""
+    raw_token = normalize_bearer_token(token)
+    if not raw_token:
+        raise AuthVerificationError("Missing session token.")
 
-def verify_token_via_backend(
-    token: str,
-    verify_url: Optional[str] = None,
-    timeout: Optional[float] = None,
-) -> dict[str, Any]:
-    """Resolve and verify caller context via backend `GET /api/v1/auth/me` (Contract v3.1 Section 2.C)."""
-    url = (
-        verify_url
-        or settings.AUTH_ME_URL
-        or settings.AUTH_VERIFY_URL
-        or f"{settings.BACKEND_URL.rstrip('/')}{AUTH_ME_PATH}"
-    )
-    req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
-    raw_token = normalize_bearer_token(token) or token
+    user_uuid = _decode_lean_jwt_user_id(raw_token)
 
     try:
-        response = httpx.get(
-            url,
-            headers={"Authorization": f"Bearer {raw_token}"},
-            timeout=req_timeout,
-        )
-    except httpx.HTTPError as exc:
-        raise AuthVerificationError(
-            f"Auth verification service unreachable: {exc}",
-            code="SERVICE_UNAVAILABLE",
-        ) from exc
-
-    return _parse_auth_me_response(response)
-
-
-async def verify_token_via_backend_async(
-    token: str,
-    verify_url: Optional[str] = None,
-    timeout: Optional[float] = None,
-) -> dict[str, Any]:
-    """Async resolution of caller context via backend `GET /api/v1/auth/me` using httpx.AsyncClient."""
-    from services.backend_client import BackendHttpClient
-
-    url = (
-        verify_url
-        or settings.AUTH_ME_URL
-        or settings.AUTH_VERIFY_URL
-        or f"{settings.BACKEND_URL.rstrip('/')}{AUTH_ME_PATH}"
-    )
-    req_timeout = timeout if timeout is not None else settings.VERIFY_TOKEN_TIMEOUT
-    raw_token = normalize_bearer_token(token) or token
-
-    client_kwargs: dict[str, Any] = {"timeout": req_timeout}
-    transport = BackendHttpClient.get_transport()
-    if transport is not None:
-        client_kwargs["transport"] = transport
-
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            response = await client.get(
-                url,
-                headers={"Authorization": f"Bearer {raw_token}"},
+        async with DatabaseManager.session() as cur:
+            # Phase 1: Look up account identity & org_id (users table has no RLS)
+            await cur.execute(
+                """
+                SELECT id, org_id, role_id, email, full_name, is_active
+                FROM users
+                WHERE id = %s
+                """,
+                (user_uuid,),
             )
-    except httpx.HTTPError as exc:
-        raise AuthVerificationError(
-            f"Auth verification service unreachable: {exc}",
-            code="SERVICE_UNAVAILABLE",
-        ) from exc
+            user_row = await cur.fetchone()
+            if not user_row:
+                raise AuthVerificationError("User account not found", code="UNAUTHORIZED")
+            if not user_row.get("is_active", False):
+                raise AuthVerificationError("Account is disabled", code="UNAUTHORIZED")
 
-    return _parse_auth_me_response(response)
+            org_id = str(user_row["org_id"])
+            role_id = str(user_row["role_id"])
+
+            # Phase 2: Set transaction-local RLS context before reading roles/role_permissions/customers
+            await cur.execute(
+                "SELECT set_config('app.current_org_id', %s, true)",
+                (org_id,),
+            )
+
+            await cur.execute("SELECT id, name FROM roles WHERE id = %s", (role_id,))
+            role_row = await cur.fetchone()
+            if not role_row:
+                raise AuthVerificationError("User has no role assigned", code="UNAUTHORIZED")
+
+            await cur.execute(
+                """
+                SELECT p.slug
+                FROM role_permissions rp
+                JOIN permissions p ON p.id = rp.permission_id
+                WHERE rp.role_id = %s
+                """,
+                (role_id,),
+            )
+            perm_rows = await cur.fetchall()
+            permissions = [str(r["slug"]) for r in perm_rows]
+
+            await cur.execute(
+                "SELECT id FROM customers WHERE user_id = %s AND org_id = %s LIMIT 1",
+                (user_uuid, org_id),
+            )
+            cust_row = await cur.fetchone()
+            customer_id = str(cust_row["id"]) if cust_row else None
+    except AuthVerificationError:
+        raise
+    except DatabaseUnavailableError as exc:
+        raise AuthVerificationError(exc.message, code="SERVICE_UNAVAILABLE") from exc
+
+    return _validate_verified_context(
+        {
+            "id": user_uuid,
+            "user_id": user_uuid,
+            "email": user_row.get("email"),
+            "full_name": user_row.get("full_name"),
+            "org_id": org_id,
+            "customer_id": customer_id,
+            "role": role_row["name"],
+            "permissions": permissions,
+            "authorized_kb_tiers": _resolve_kb_tiers(permissions),
+            "is_active": True,
+        }
+    )
+
+
+def verify_token_via_database(token: str) -> dict[str, Any]:
+    """Synchronously resolve and verify caller context directly from PostgreSQL."""
+    if DatabaseManager.get_connection_factory() is not None:
+        return asyncio.run(verify_token_via_database_async(token))
+
+    raw_token = normalize_bearer_token(token)
+    if not raw_token:
+        raise AuthVerificationError("Missing session token.")
+
+    user_uuid = _decode_lean_jwt_user_id(raw_token)
+    conninfo = build_conninfo()
+    try:
+        with psycopg.connect(
+            conninfo,
+            connect_timeout=int(settings.DB_CONNECT_TIMEOUT),
+            row_factory=dict_row,
+        ) as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, org_id, role_id, email, full_name, is_active FROM users WHERE id = %s",
+                        (user_uuid,),
+                    )
+                    user_row = cur.fetchone()
+                    if not user_row:
+                        raise AuthVerificationError("User account not found", code="UNAUTHORIZED")
+                    if not user_row.get("is_active", False):
+                        raise AuthVerificationError("Account is disabled", code="UNAUTHORIZED")
+
+                    org_id = str(user_row["org_id"])
+                    role_id = str(user_row["role_id"])
+                    cur.execute("SELECT set_config('app.current_org_id', %s, true)", (org_id,))
+
+                    cur.execute("SELECT id, name FROM roles WHERE id = %s", (role_id,))
+                    role_row = cur.fetchone()
+                    if not role_row:
+                        raise AuthVerificationError("User has no role assigned", code="UNAUTHORIZED")
+
+                    cur.execute(
+                        """
+                        SELECT p.slug
+                        FROM role_permissions rp
+                        JOIN permissions p ON p.id = rp.permission_id
+                        WHERE rp.role_id = %s
+                        """,
+                        (role_id,),
+                    )
+                    permissions = [str(r["slug"]) for r in cur.fetchall()]
+
+                    cur.execute(
+                        "SELECT id FROM customers WHERE user_id = %s AND org_id = %s LIMIT 1",
+                        (user_uuid, org_id),
+                    )
+                    cust_row = cur.fetchone()
+                    customer_id = str(cust_row["id"]) if cust_row else None
+    except AuthVerificationError:
+        raise
+    except (psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, OSError, psycopg.Error) as exc:
+        raise AuthVerificationError(f"Database auth verification failed: {exc}", code="SERVICE_UNAVAILABLE") from exc
+
+    return _validate_verified_context(
+        {
+            "id": user_uuid,
+            "user_id": user_uuid,
+            "email": user_row.get("email"),
+            "full_name": user_row.get("full_name"),
+            "org_id": org_id,
+            "customer_id": customer_id,
+            "role": role_row["name"],
+            "permissions": permissions,
+            "authorized_kb_tiers": _resolve_kb_tiers(permissions),
+            "is_active": True,
+        }
+    )
 
 
 def verify_session_token(
     token: str,
     mode: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Verify a session token and return a validated user context (user_id, org_id, role)."""
+    """Verify a session token and return a validated user context (database or local test mode)."""
     raw_token = normalize_bearer_token(token)
     if not raw_token:
         raise AuthVerificationError("Missing session token.")
 
-    resolved_mode = (mode or settings.VERIFY_TOKEN_MODE or "auto").lower()
-    if resolved_mode == "auto":
-        resolved_mode = "remote" if (settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL) else "local"
-
-    if resolved_mode == "remote":
-        return verify_token_via_backend(raw_token)
+    if _is_database_auth_mode(mode):
+        return verify_token_via_database(raw_token)
 
     try:
         ctx = verify_jwt(raw_token)
@@ -467,17 +562,13 @@ async def verify_session_token_async(
     token: str,
     mode: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Async session token verification supporting remote GET /api/v1/auth/me and local Lean JWT."""
+    """Async session token verification supporting direct PostgreSQL resolution and local Lean JWT."""
     raw_token = normalize_bearer_token(token)
     if not raw_token:
         raise AuthVerificationError("Missing session token.")
 
-    resolved_mode = (mode or settings.VERIFY_TOKEN_MODE or "auto").lower()
-    if resolved_mode == "auto":
-        resolved_mode = "remote" if (settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL) else "local"
-
-    if resolved_mode == "remote":
-        return await verify_token_via_backend_async(raw_token)
+    if _is_database_auth_mode(mode):
+        return await verify_token_via_database_async(raw_token)
 
     try:
         ctx = verify_jwt(raw_token)
@@ -578,20 +669,16 @@ def verify_and_consume_approval_token(
     expected_invoice_id: str,
     expected_amount: float,
     expected_org_id: str,
+    *,
+    consume: bool = True,
 ) -> tuple[bool, Optional[str]]:
-    """Verify approval token signature, payload bindings, TTL, and enforce single-use (Section 6.6).
-
-    Supports:
-    - Path A: support_ai-backend 3-part dot format `{expires_at}.{approver_id}.{signature}`
-    - Path B: Legacy 6-part colon HMAC format `{invoice_id}:{amount}:{org_id}:{approver_id}:{expires_at}:{sig}`
-    - Path C: HS256 JWT format (`aud="refund-approval"`)
-    """
+    """Verify approval token signature, payload bindings, TTL, and optionally record single-use."""
     if not token or not str(token).strip():
         return False, "Approval token is required."
 
     token_str = str(token).strip()
     sig_key = extract_approval_signature(token_str)
-    if _is_approval_token_consumed(token_str, sig_or_hash=sig_key, org_id=expected_org_id):
+    if consume and _is_approval_token_consumed(token_str, sig_or_hash=sig_key, org_id=expected_org_id):
         return False, "Approval token has already been consumed."
 
     # Path A: support_ai-backend 3-part dot format: f"{expires_at}.{approver_id}.{signature}"
@@ -623,7 +710,8 @@ def verify_and_consume_approval_token(
             if not matched:
                 return False, "Invalid approval token signature or payload mismatch."
 
-            _mark_approval_token_consumed(token_str, sig_or_hash=provided_sig)
+            if consume:
+                _mark_approval_token_consumed(token_str, sig_or_hash=provided_sig)
             return True, None
 
     # Path B: Raw HMAC format: f"{invoice_id}:{amount}:{org_id}:{approver_id}:{expires_at}:{sig}"
@@ -661,7 +749,8 @@ def verify_and_consume_approval_token(
             if str(o_id) != str(expected_org_id):
                 return False, "Approval token organization mismatch."
 
-            _mark_approval_token_consumed(token_str, sig_or_hash=provided_sig)
+            if consume:
+                _mark_approval_token_consumed(token_str, sig_or_hash=provided_sig)
             return True, None
 
     # Path C: JWT format (aud="refund-approval")
@@ -687,7 +776,8 @@ def verify_and_consume_approval_token(
     if str(payload.get("org_id")) != str(expected_org_id):
         return False, "Approval token organization mismatch."
 
-    _mark_approval_token_consumed(token_str, sig_or_hash=sig_key)
+    if consume:
+        _mark_approval_token_consumed(token_str, sig_or_hash=sig_key)
     return True, None
 
 
@@ -743,7 +833,7 @@ def resolve_verified_user_context(
     user_context: Optional[Any] = None,
     session_token: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve and strictly verify caller context from session_token or user_context (MCP-2.1)."""
+    """Resolve and strictly verify caller context from session_token or user_context."""
     cached_ctx = _REQUEST_VERIFIED_CTX.get()
     if cached_ctx is not None:
         return cached_ctx
@@ -751,9 +841,7 @@ def resolve_verified_user_context(
     if session_token is not None and str(session_token).strip():
         return verify_session_token(str(session_token))
 
-    mode = (settings.VERIFY_TOKEN_MODE or "auto").lower()
-    is_remote = mode == "remote" or (mode == "auto" and bool(settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL))
-    if is_remote:
+    if _is_database_auth_mode():
         raise AuthVerificationError(
             "A verified Bearer session token (via MCP _meta or Authorization header) is required.",
             code="UNAUTHORIZED",
@@ -774,9 +862,7 @@ async def resolve_verified_user_context_async(
     if session_token is not None and str(session_token).strip():
         return await verify_session_token_async(str(session_token))
 
-    mode = (settings.VERIFY_TOKEN_MODE or "auto").lower()
-    is_remote = mode == "remote" or (mode == "auto" and bool(settings.AUTH_ME_URL or settings.AUTH_VERIFY_URL))
-    if is_remote:
+    if _is_database_auth_mode():
         raise AuthVerificationError(
             "A verified Bearer session token (via MCP _meta or Authorization header) is required.",
             code="UNAUTHORIZED",

@@ -1,4 +1,4 @@
-"""Comprehensive unit test suite for Contract v2.3 Final (REST-delegated MCP)."""
+"""Comprehensive unit test suite for Contract v2.3 / v3.1 (Direct PostgreSQL MCP)."""
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -8,13 +8,13 @@ from data.mock_identities import (
     CHARLIE_CONTEXT,
     DAVE_CONTEXT,
 )
-from services.backend_client import BackendHttpClient
-from tests.mock_backend import (
+from db.connection import DatabaseManager
+from tests.mock_db import (
     CHARLIE_INVOICE_ID,
     CHARLIE_TICKET_ID,
     ORG_B_CUSTOMER_ID,
     OTHER_ORG_A_TICKET_ID,
-    build_mock_transport,
+    build_mock_db,
 )
 from tools.tickets import (
     add_internal_note,
@@ -84,23 +84,23 @@ class TestContractV23IdentitiesAndJWT(unittest.TestCase):
 
 class TestContractV23HealthProbe(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_health_probe(self):
         health = await check_health()
         self.assertEqual(health["status"], "available")
-        self.assertEqual(health["backend"], "connected")
+        self.assertEqual(health["database"], "connected")
         self.assertEqual(health["version"], "2.0.0")
 
 
 class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
@@ -109,7 +109,7 @@ class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
         self.dave_ctx = make_auth_context(self.dave_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_charlie_views_own_ticket(self):
         res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
@@ -135,15 +135,15 @@ class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
 
 class TestContractV23Tool2SearchTickets(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.bob_ctx = make_auth_context(self.bob_tok)
         self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_substring_search_matching(self):
         res = await search_tickets(query="renewal", ctx=self.bob_ctx)
@@ -158,15 +158,15 @@ class TestContractV23Tool2SearchTickets(unittest.IsolatedAsyncioTestCase):
 
 class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.bob_ctx = make_auth_context(self.bob_tok)
         self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_customer_creation_auto_binds_customer_id(self):
         res = await create_ticket(
@@ -205,15 +205,15 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
 
 class TestContractV23Tool4UpdateTicketStatus(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, self.state = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, self.state = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.bob_ctx = make_auth_context(self.bob_tok)
         self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_staff_follows_valid_lifecycle(self):
         res1 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.bob_ctx)
@@ -225,7 +225,8 @@ class TestContractV23Tool4UpdateTicketStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2["data"]["status"], "resolved")
 
     async def test_invalid_lifecycle_transition_returns_conflict(self):
-        res = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "open", ctx=self.bob_ctx)
+        self.state.tickets[OTHER_ORG_A_TICKET_ID]["status"] = "closed"
+        res = await update_ticket_status(OTHER_ORG_A_TICKET_ID, "resolved", ctx=self.bob_ctx)
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "CONFLICT")
 
@@ -244,15 +245,15 @@ class TestContractV23Tool4UpdateTicketStatus(unittest.IsolatedAsyncioTestCase):
 
 class TestContractV23Tool5AddInternalNote(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
         self.bob_ctx = make_auth_context(self.bob_tok)
         self.charlie_ctx = make_auth_context(self.charlie_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_customer_forbidden(self):
         res = await add_internal_note(CHARLIE_TICKET_ID, "Customer note attempt", ctx=self.charlie_ctx)
@@ -273,15 +274,15 @@ class TestContractV23Tool5AddInternalNote(unittest.IsolatedAsyncioTestCase):
 
 class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        transport, _ = build_mock_transport()
-        BackendHttpClient.set_transport(transport)
+        factory, _ = build_mock_db()
+        DatabaseManager.set_connection_factory(factory)
         self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
         self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         self.alice_ctx = make_auth_context(self.alice_tok)
         self.bob_ctx = make_auth_context(self.bob_tok)
 
     def tearDown(self) -> None:
-        BackendHttpClient.set_transport(None)
+        DatabaseManager.set_connection_factory(None)
 
     async def test_support_agent_forbidden(self):
         res = await issue_refund(
@@ -294,7 +295,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
 
-    async def test_high_value_refund_without_token_forbidden(self):
+    async def test_high_value_refund_without_token_requires_approval(self):
         res = await issue_refund(
             invoice_id=CHARLIE_INVOICE_ID,
             amount="250.00",
@@ -304,7 +305,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             ctx=self.alice_ctx,
         )
         self.assertFalse(res.get("success"))
-        self.assertEqual(res["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res["error"]["code"], "REQUIRES_APPROVAL")
 
     async def test_high_value_refund_with_valid_token_and_single_use(self):
         amount = 150.00
@@ -335,7 +336,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res2["error"]["code"], "FORBIDDEN")
         self.assertIn("consumed", res2["error"]["message"])
 
-    async def test_refund_exceeding_balance_conflict(self):
+    async def test_refund_exceeding_balance_returns_bad_request(self):
         token = generate_approval_token(
             CHARLIE_INVOICE_ID,
             999.00,
@@ -351,7 +352,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             ctx=self.alice_ctx,
         )
         self.assertFalse(res.get("success"))
-        self.assertEqual(res["error"]["code"], "CONFLICT")
+        self.assertEqual(res["error"]["code"], "BAD_REQUEST")
 
 
 if __name__ == "__main__":
