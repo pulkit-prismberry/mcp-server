@@ -32,9 +32,12 @@ class Settings:
     DB_POOL_MIN_SIZE: int = max(1, int(os.getenv("DB_POOL_MIN_SIZE", "1")))
     DB_POOL_SIZE: int = max(1, int(os.getenv("DB_POOL_SIZE", "5")))
 
-    # Token verification mode: 'auto' | 'database' | 'local' ('remote'/'db' map to 'database')
+    # Token / Context verification mode: 'auto' | 'database' | 'local' ('remote'/'db' map to 'database')
     VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()
     REQUIRE_AUTH_CONTEXT: bool = os.getenv("REQUIRE_AUTH_CONTEXT", "true").lower() in ("true", "1", "yes")
+    # CONTRACTS v4.1: accept pre-resolved caller context propagated via MCP _meta / X-User-Context
+    ALLOW_META_CONTEXT: bool = os.getenv("ALLOW_META_CONTEXT", "true").lower() in ("true", "1", "yes")
+    INTERNAL_SERVICE_KEY: str = os.getenv("INTERNAL_SERVICE_KEY", "").strip()
 
     # JWT Settings (HS256 pinned)
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production-min-32-chars")

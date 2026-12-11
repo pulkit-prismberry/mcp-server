@@ -1,4 +1,4 @@
-"""Tool-level RBAC & prompt-injection hardening middleware enforcing Contract v3.0 prior to Backend/DB execution."""
+"""Tool-level RBAC & prompt-injection hardening middleware enforcing Contract v4.1 prior to DB execution."""
 from functools import wraps
 import inspect
 import logging
@@ -9,8 +9,9 @@ from utils.auth import (
     _REQUEST_VERIFIED_CTX,
     UNTRUSTED_LLM_IDENTITY_FIELDS,
     AuthVerificationError,
+    extract_context_from_mcp_context,
+    extract_internal_service_key_from_mcp_context,
     extract_token_from_mcp_context,
-    generate_jwt,
     has_permission,
     normalize_bearer_token,
     resolve_verified_user_context,
@@ -89,8 +90,8 @@ def _prepare_request(
     sig: inspect.Signature,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> tuple[Optional[Any], Optional[str]]:
-    """Strip LLM-injected identity kwargs and extract verified auth inputs from Context."""
+) -> tuple[Optional[Any], Optional[str], Optional[str]]:
+    """Strip LLM-injected identity kwargs and extract out-of-band auth inputs from Context."""
     stripped_keys = [k for k in UNTRUSTED_LLM_IDENTITY_FIELDS if k in kwargs]
     if stripped_keys:
         logger.warning(
@@ -106,20 +107,18 @@ def _prepare_request(
     arguments = bound.arguments
 
     ctx = arguments.get("ctx")
+    propagated_context = extract_context_from_mcp_context(ctx)
     effective_token = extract_token_from_mcp_context(ctx)
+    service_key = extract_internal_service_key_from_mcp_context(ctx)
 
-    # Caller-supplied user_context is never trusted; authentication is driven solely by verified token
-    return None, effective_token
+    # Caller-supplied kwargs are never trusted; auth comes strictly from out-of-band Context metadata/headers
+    return propagated_context, effective_token, service_key
 
 
 def _resolve_forward_token(verified_ctx: dict[str, Any], effective_token: Optional[str]) -> Optional[str]:
-    """Return raw bearer token to forward to Backend, or mint a test JWT in offline local mode."""
-    normalized = normalize_bearer_token(effective_token)
-    if normalized:
-        return normalized
-    if verified_ctx.get("user_id"):
-        return generate_jwt(verified_ctx, lean=True)
-    return None
+    """Return normalized incoming Bearer token if present (never mint synthetic JWTs in v4.1 direct-DB mode)."""
+    _ = verified_ctx
+    return normalize_bearer_token(effective_token)
 
 
 def require_permissions(
@@ -127,7 +126,7 @@ def require_permissions(
     require_all: bool = False,
     message: Optional[str] = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator enforcing authentication and canonical permissions before tool & Backend execution.
+    """Decorator enforcing authentication and canonical permissions before tool & DB execution.
 
     Supports both async and sync tools while preserving function signatures via `functools.wraps`
     so FastMCP schema generation and `Context` injection continue to work seamlessly.
@@ -139,12 +138,14 @@ def require_permissions(
         if inspect.iscoroutinefunction(func):
             @wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                user_context, effective_token = _prepare_request(func.__name__, sig, args, kwargs)
-
                 try:
+                    propagated_context, effective_token, service_key = _prepare_request(
+                        func.__name__, sig, args, kwargs
+                    )
                     verified_ctx = await resolve_verified_user_context_async(
-                        user_context=user_context,
                         session_token=effective_token,
+                        propagated_context=propagated_context,
+                        internal_service_key=service_key,
                     )
                 except AuthVerificationError as exc:
                     return error_response(exc.code, exc.message)
@@ -172,12 +173,14 @@ def require_permissions(
 
         @wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            user_context, effective_token = _prepare_request(func.__name__, sig, args, kwargs)
-
             try:
+                propagated_context, effective_token, service_key = _prepare_request(
+                    func.__name__, sig, args, kwargs
+                )
                 verified_ctx = resolve_verified_user_context(
-                    user_context=user_context,
                     session_token=effective_token,
+                    propagated_context=propagated_context,
+                    internal_service_key=service_key,
                 )
             except AuthVerificationError as exc:
                 return error_response(exc.code, exc.message)

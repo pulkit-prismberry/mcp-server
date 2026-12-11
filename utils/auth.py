@@ -1,9 +1,10 @@
-"""Authentication utilities, deterministic test identities, and zero-trust token helpers (Contract v3.1 Locked)."""
+"""Authentication utilities, deterministic test identities, and zero-trust context/token helpers (Contract v4.1)."""
 from collections.abc import Mapping
 from contextvars import ContextVar
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import time
 from typing import Any, Optional
@@ -27,7 +28,17 @@ _REQUEST_BEARER_TOKEN: ContextVar[Optional[str]] = ContextVar(
 )
 
 UNTRUSTED_LLM_IDENTITY_FIELDS: frozenset[str] = frozenset(
-    {"org_id", "user_id", "tenant_id", "user_context", "session_token"}
+    {
+        "org_id",
+        "user_id",
+        "tenant_id",
+        "user_context",
+        "context",
+        "caller_context",
+        "session_token",
+        "auth_token",
+        "authorization",
+    }
 )
 
 
@@ -829,14 +840,99 @@ def normalize_user_context(context: Optional[Any] = None) -> dict[str, Any]:
     raise AuthVerificationError("Invalid user context format.")
 
 
+def _normalize_optional_uuid(raw_value: Any, *, field_name: str) -> str:
+    if raw_value is None or not str(raw_value).strip():
+        raise AuthVerificationError(f"Caller context missing required UUID '{field_name}'.", code="UNAUTHORIZED")
+    try:
+        return str(uuid.UUID(str(raw_value).strip()))
+    except ValueError as exc:
+        raise AuthVerificationError(f"Caller context contains invalid UUID '{field_name}'.", code="UNAUTHORIZED") from exc
+
+
+def validate_propagated_user_context(raw_ctx: Any) -> dict[str, Any]:
+    """Validate and normalize a pre-resolved v4.1 caller context passed out-of-band."""
+    if not isinstance(raw_ctx, Mapping):
+        raise AuthVerificationError("Propagated caller context must be a JSON object.", code="UNAUTHORIZED")
+
+    raw_dict = dict(raw_ctx)
+    if raw_dict.get("is_active") is False:
+        raise AuthVerificationError("Account is disabled", code="UNAUTHORIZED")
+
+    raw_id = raw_dict.get("id")
+    raw_user_id = raw_dict.get("user_id")
+    if raw_id and raw_user_id and str(raw_id) != str(raw_user_id):
+        raise AuthVerificationError("Verified user context has mismatched id and user_id claims.", code="UNAUTHORIZED")
+
+    user_uuid = _normalize_optional_uuid(raw_user_id or raw_dict.get("sub") or raw_id, field_name="user_id")
+    org_uuid = _normalize_optional_uuid(raw_dict.get("org_id"), field_name="org_id")
+
+    raw_cust = raw_dict.get("customer_id")
+    customer_uuid: Optional[str] = None
+    if raw_cust is not None and str(raw_cust).strip():
+        customer_uuid = _normalize_optional_uuid(raw_cust, field_name="customer_id")
+
+    role = raw_dict.get("role")
+    if not isinstance(role, str) or not role.strip():
+        raise AuthVerificationError("Verified user context is missing required claim 'role'.", code="UNAUTHORIZED")
+
+    raw_perms = raw_dict.get("permissions")
+    if not isinstance(raw_perms, (list, tuple)) or not all(isinstance(p, str) for p in raw_perms):
+        raise AuthVerificationError("Caller context 'permissions' must be a list of strings.", code="UNAUTHORIZED")
+    permissions = [p.strip() for p in raw_perms if p.strip()]
+
+    raw_tiers = raw_dict.get("authorized_kb_tiers")
+    if raw_tiers is None:
+        tiers = _resolve_kb_tiers(permissions)
+    elif isinstance(raw_tiers, (list, tuple)) and all(isinstance(t, str) for t in raw_tiers):
+        tiers = [t.strip() for t in raw_tiers if t.strip()]
+    else:
+        raise AuthVerificationError("Caller context 'authorized_kb_tiers' must be a list of strings.", code="UNAUTHORIZED")
+
+    return _validate_verified_context(
+        {
+            "id": user_uuid,
+            "user_id": user_uuid,
+            "email": raw_dict.get("email"),
+            "full_name": raw_dict.get("full_name"),
+            "org_id": org_uuid,
+            "customer_id": customer_uuid,
+            "role": role.strip(),
+            "permissions": permissions,
+            "authorized_kb_tiers": tiers,
+            "is_active": True,
+        }
+    )
+
+
+def _check_propagated_context_allowed(internal_service_key: Optional[str]) -> None:
+    raw_allow = getattr(settings, "ALLOW_META_CONTEXT", True)
+    allow_meta = raw_allow if isinstance(raw_allow, bool) else True
+    if not allow_meta:
+        raise AuthVerificationError("Out-of-band caller context propagation is disabled.", code="UNAUTHORIZED")
+
+    raw_expected = getattr(settings, "INTERNAL_SERVICE_KEY", "")
+    expected_key = raw_expected.strip() if isinstance(raw_expected, str) else ""
+    if expected_key:
+        provided = internal_service_key.strip() if isinstance(internal_service_key, str) else ""
+        if not provided or not hmac.compare_digest(expected_key.encode("utf-8"), provided.encode("utf-8")):
+            raise AuthVerificationError("Invalid or missing internal service key.", code="UNAUTHORIZED")
+
+
 def resolve_verified_user_context(
     user_context: Optional[Any] = None,
     session_token: Optional[str] = None,
+    *,
+    propagated_context: Optional[Any] = None,
+    internal_service_key: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve and strictly verify caller context from session_token or user_context."""
+    """Resolve caller context from ContextVar, v4.1 propagated metadata, or Bearer JWT."""
     cached_ctx = _REQUEST_VERIFIED_CTX.get()
     if cached_ctx is not None:
         return cached_ctx
+
+    if propagated_context is not None:
+        _check_propagated_context_allowed(internal_service_key)
+        return validate_propagated_user_context(propagated_context)
 
     if session_token is not None and str(session_token).strip():
         return verify_session_token(str(session_token))
@@ -853,11 +949,18 @@ def resolve_verified_user_context(
 async def resolve_verified_user_context_async(
     user_context: Optional[Any] = None,
     session_token: Optional[str] = None,
+    *,
+    propagated_context: Optional[Any] = None,
+    internal_service_key: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Async resolution & verification of caller context from session_token or user_context."""
+    """Async resolution of caller context from ContextVar, v4.1 propagated metadata, or Bearer JWT."""
     cached_ctx = _REQUEST_VERIFIED_CTX.get()
     if cached_ctx is not None:
         return cached_ctx
+
+    if propagated_context is not None:
+        _check_propagated_context_allowed(internal_service_key)
+        return validate_propagated_user_context(propagated_context)
 
     if session_token is not None and str(session_token).strip():
         return await verify_session_token_async(str(session_token))
@@ -871,77 +974,135 @@ async def resolve_verified_user_context_async(
     return normalize_user_context(user_context)
 
 
+def _extract_meta_and_headers(ctx: Optional[Any]) -> tuple[Optional[Any], Optional[Any]]:
+    """Unwrap FastMCP request_context.meta and HTTP request.headers without touching env vars."""
+    if ctx is None:
+        return None, None
+
+    try:
+        req_ctx = getattr(ctx, "request_context", None)
+    except Exception:
+        req_ctx = None
+
+    if req_ctx is None:
+        if hasattr(ctx, "meta") or hasattr(ctx, "request"):
+            req_ctx = ctx
+        elif isinstance(ctx, dict):
+            req_ctx = ctx.get("request_context") or ctx
+
+    if req_ctx is None:
+        return None, None
+
+    meta = req_ctx.get("meta") if isinstance(req_ctx, dict) else getattr(req_ctx, "meta", None)
+    http_req = req_ctx.get("request") if isinstance(req_ctx, dict) else getattr(req_ctx, "request", None)
+    headers = None
+    if http_req is not None:
+        headers = http_req.get("headers") if isinstance(http_req, dict) else getattr(http_req, "headers", None)
+    return meta, headers
+
+
+def _lookup_container_value(container: Any, keys: tuple[str, ...]) -> Any:
+    """Read the first non-None value matching keys from a Mapping, object, or Pydantic model_extra."""
+    if container is None:
+        return None
+    for key in keys:
+        val = container.get(key) if (isinstance(container, Mapping) or hasattr(container, "get")) else getattr(container, key, None)
+        if val is not None:
+            return val
+    extra = getattr(container, "model_extra", None)
+    if isinstance(extra, Mapping):
+        for key in keys:
+            val = extra.get(key)
+            if val is not None:
+                return val
+    return None
+
+
 def extract_token_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
     """Extract an agent-injected Bearer / session token from FastMCP Context _meta or HTTP headers.
 
-    Checks in priority order:
-    1. MCP request `_meta` (`authorization`, `Authorization`, `session_token`, `access_token`, `token`).
-    2. HTTP request headers when running over StreamableHTTP / SSE (`Authorization`, `x-session-token`).
-
     Security invariant: Process-wide environment variables are NEVER used for request authentication.
     """
+    meta, headers = _extract_meta_and_headers(ctx)
     token_keys = ("authorization", "Authorization", "session_token", "access_token", "token")
+    if meta is not None:
+        for key in token_keys:
+            val = _lookup_container_value(meta, (key,))
+            if isinstance(val, str) and val.strip():
+                return val.strip()
 
-    if ctx is not None:
+    if headers is not None:
+        for hdr in ("authorization", "Authorization", "x-session-token"):
+            val = _lookup_container_value(headers, (hdr,))
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    return None
+
+
+def extract_context_from_mcp_context(ctx: Optional[Any]) -> Optional[dict[str, Any]]:
+    """Extract pre-resolved v4.1 caller context dict from FastMCP Context _meta or HTTP headers."""
+    meta, headers = _extract_meta_and_headers(ctx)
+    raw = None
+    if meta is not None:
+        raw = _lookup_container_value(meta, ("context", "user_context", "caller_context"))
+    if raw is None and headers is not None:
+        raw = _lookup_container_value(headers, ("x-user-context", "X-User-Context"))
+
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
         try:
-            req_ctx = getattr(ctx, "request_context", None)
-        except Exception:
-            req_ctx = None
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise AuthVerificationError("Caller context payload is not valid JSON.", code="UNAUTHORIZED") from exc
+        if not isinstance(parsed, Mapping):
+            raise AuthVerificationError("Caller context payload must decode to a JSON object.", code="UNAUTHORIZED")
+        return dict(parsed)
 
-        if req_ctx is None:
-            if hasattr(ctx, "meta") or hasattr(ctx, "request"):
-                req_ctx = ctx
-            elif isinstance(ctx, dict):
-                req_ctx = ctx.get("request_context") or ctx
+    raise AuthVerificationError("Propagated caller context has unsupported type.", code="UNAUTHORIZED")
 
-        if req_ctx is not None:
-            meta = req_ctx.get("meta") if isinstance(req_ctx, dict) else getattr(req_ctx, "meta", None)
-            if meta is not None:
-                for key in token_keys:
-                    val = meta.get(key) if (isinstance(meta, Mapping) or hasattr(meta, "get")) else getattr(meta, key, None)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-                # Check Pydantic model_extra if meta is a BaseModel with extra="allow"
-                extra = getattr(meta, "model_extra", None)
-                if isinstance(extra, Mapping):
-                    for key in token_keys:
-                        val = extra.get(key)
-                        if isinstance(val, str) and val.strip():
-                            return val.strip()
 
-            http_req = (
-                req_ctx.get("request")
-                if isinstance(req_ctx, dict)
-                else getattr(req_ctx, "request", None)
-            )
-            headers = None
-            if http_req is not None:
-                headers = (
-                    http_req.get("headers")
-                    if isinstance(http_req, dict)
-                    else getattr(http_req, "headers", None)
-                )
-            if headers is not None:
-                for hdr in ("authorization", "Authorization", "x-session-token"):
-                    val = headers.get(hdr) if (isinstance(headers, Mapping) or hasattr(headers, "get")) else getattr(headers, hdr, None)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-
+def extract_internal_service_key_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
+    """Extract optional X-Internal-Service-Key from FastMCP Context _meta or HTTP headers."""
+    meta, headers = _extract_meta_and_headers(ctx)
+    if meta is not None:
+        val = _lookup_container_value(
+            meta,
+            ("internal_service_key", "x_internal_service_key", "x-internal-service-key", "X-Internal-Service-Key"),
+        )
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if headers is not None:
+        val = _lookup_container_value(headers, ("x-internal-service-key", "X-Internal-Service-Key"))
+        if isinstance(val, str) and val.strip():
+            return val.strip()
     return None
 
 
 def make_auth_context(
     token: Optional[str] = None,
     *,
+    context: Optional[dict[str, Any]] = None,
+    internal_service_key: Optional[str] = None,
     meta: Optional[dict[str, Any]] = None,
 ) -> Any:
-    """Create a mock Context-like object for testing and programmatic invocation with metadata."""
+    """Create a mock Context-like object for testing Bearer JWT or v4.1 meta context propagation."""
     from types import SimpleNamespace
 
     auth_meta = dict(meta) if meta else {}
     if token and "authorization" not in auth_meta and "Authorization" not in auth_meta:
         normalized = normalize_bearer_token(token)
         auth_meta["authorization"] = f"Bearer {normalized}" if normalized else token
+    if context is not None and "context" not in auth_meta:
+        auth_meta["context"] = dict(context)
+    if internal_service_key is not None and "internal_service_key" not in auth_meta:
+        auth_meta["internal_service_key"] = internal_service_key
 
     return SimpleNamespace(
         request_context=SimpleNamespace(

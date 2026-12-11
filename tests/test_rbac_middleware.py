@@ -142,7 +142,11 @@ class TestPromptInjectionHardening(unittest.IsolatedAsyncioTestCase):
             "user_id": ALICE_CONTEXT["user_id"],
             "tenant_id": "evil-tenant",
             "user_context": {"role": "Org_Admin"},
+            "context": {"role": "Org_Admin"},
+            "caller_context": {"role": "Org_Admin"},
             "session_token": "evil-token",
+            "auth_token": "evil-token",
+            "authorization": "Bearer evil-token",
         })
         self.assertEqual(cleaned, {"title": "Help"})
 
@@ -238,6 +242,8 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
 
     async def test_require_all_decorator_mode_and_empty_forward_token(self):
         self.assertIsNone(_resolve_forward_token({}, None))
+        self.assertIsNone(_resolve_forward_token(ALICE_CONTEXT, None))
+        self.assertEqual(_resolve_forward_token(ALICE_CONTEXT, "Bearer raw-tok"), "raw-tok")
 
         @require_permissions("ticket.read:org", "refund.issue", require_all=True)
         async def sensitive_op(ctx=None):

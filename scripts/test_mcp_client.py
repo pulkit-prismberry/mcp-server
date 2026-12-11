@@ -111,6 +111,17 @@ async def run_mcp_tests():
             txt4 = res4.content[0].text if res4.content else "{}"
             print(txt4)
             _assert_code(txt4, True)
+            print("\n--------------------------------------------------\n")
+
+            print("[Test 5] Calling 'get_ticket_details' with v4.1 meta context (Zero JWT):")
+            res5 = await session.call_tool(
+                "get_ticket_details",
+                arguments={"ticket_id": CHARLIE_TICKET_ID},
+                meta={"context": CHARLIE_CONTEXT},
+            )
+            txt5 = res5.content[0].text if res5.content else "{}"
+            print(txt5)
+            _assert_code(txt5, True)
             print("\n==================================================")
             print("        All MCP Server tests completed!           ")
             print("==================================================")
