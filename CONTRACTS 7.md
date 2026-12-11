@@ -1,3 +1,5 @@
+> **[SUPERSEDED — Historical v3.1 REST-Only Draft]:** Replaced by [CONTRACTS.md](CONTRACTS.md) (`v4.1 — Phase-0 Locked`). Retain only for historical reference.
+
 # Multi-Tenant B2B Customer Support AI — Shared Team Contract (v3.1 Locked)
 **Maintainer:** Tarun Saini (Backend & Database)  
 **Stakeholders:** Pulkit Singla (MCP), Akshit Chandel (RAG), Shashank Pathania (LangGraph)

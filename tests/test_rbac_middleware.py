@@ -46,8 +46,29 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
             if any(tbl in sql for tbl in ("FROM tickets", "INSERT INTO tickets", "UPDATE tickets", "INSERT INTO ticket_notes", "FROM invoices"))
         ]
 
-    async def test_issue_refund_blocked_for_non_org_admin_before_backend_http(self):
-        for caller in (BOB_CONTEXT, CHARLIE_CONTEXT):
+    async def test_issue_refund_blocked_for_unauthorized_roles_before_db(self):
+        restricted_staff = {
+            "user_id": "bbbbbbb9-9999-9999-9999-999999999999",
+            "org_id": BOB_CONTEXT["org_id"],
+            "role": "Triage_Only_Agent",
+            "permissions": ["ticket.read:org", "ticket.status:update"],
+            "is_active": True,
+        }
+        self.state.roles["role-org-a-triage-only"] = {
+            "id": "role-org-a-triage-only",
+            "org_id": BOB_CONTEXT["org_id"],
+            "name": "Triage_Only_Agent",
+            "permissions": list(restricted_staff["permissions"]),
+        }
+        self.state.users[restricted_staff["user_id"]] = {
+            "id": restricted_staff["user_id"],
+            "org_id": BOB_CONTEXT["org_id"],
+            "role_id": "role-org-a-triage-only",
+            "email": "triage@orga.com",
+            "full_name": "Triage Agent",
+            "is_active": True,
+        }
+        for caller in (restricted_staff, CHARLIE_CONTEXT):
             tok = generate_jwt(caller, lean=True)
             res = await issue_refund(
                 invoice_id=CHARLIE_INVOICE_ID,
@@ -205,7 +226,6 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
         DatabaseManager.set_connection_factory(None)
 
     async def test_service_layer_blocks_unauthorized_calls_before_backend_http(self):
-        bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
         charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
 
         res_refund = await TicketService.issue_refund(
@@ -213,13 +233,13 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
             amount="25.00",
             reason="Direct service escalation",
             idempotency_key="idemp-svc-rbac-1",
-            session_token=bob_tok,
+            session_token=charlie_tok,
         )
         self.assertFalse(res_refund["success"])
         self.assertEqual(res_refund["error"]["code"], "FORBIDDEN")
         self.assertEqual(res_refund["error"]["details"]["error_type"], "PermissionDenied")
         self.assertEqual(res_refund["error"]["details"]["required_permissions"], ["refund.issue"])
-        self.assertEqual(res_refund["error"]["details"]["caller_permissions"], BOB_CONTEXT["permissions"])
+        self.assertEqual(res_refund["error"]["details"]["caller_permissions"], CHARLIE_CONTEXT["permissions"])
 
         res_note = await TicketService.add_internal_note(
             ticket_id=CHARLIE_TICKET_ID,
@@ -251,7 +271,7 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(_resolve_forward_token(ALICE_CONTEXT, None))
         self.assertEqual(_resolve_forward_token(ALICE_CONTEXT, "Bearer raw-tok"), "raw-tok")
 
-        @require_permissions("ticket.read:org", "refund.issue", require_all=True)
+        @require_permissions("ticket.read:org", "role.manage", require_all=True)
         async def sensitive_op(ctx=None):
             return {"success": True, "data": "ok", "error": None}
 
@@ -260,7 +280,7 @@ class TestServiceLevelAndDecoratorRBACPatterns(unittest.IsolatedAsyncioTestCase)
         self.assertFalse(res_bob["success"])
         self.assertEqual(res_bob["error"]["code"], "FORBIDDEN")
         self.assertEqual(res_bob["error"]["details"]["error_type"], "PermissionDenied")
-        self.assertEqual(res_bob["error"]["details"]["required_permissions"], ["ticket.read:org", "refund.issue"])
+        self.assertEqual(res_bob["error"]["details"]["required_permissions"], ["ticket.read:org", "role.manage"])
 
         alice_ctx = make_auth_context(generate_jwt(ALICE_CONTEXT, lean=True))
         res_alice = await sensitive_op(ctx=alice_ctx)

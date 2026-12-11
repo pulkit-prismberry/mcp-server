@@ -501,5 +501,5 @@ class TicketService:
         return {
             "status": "available" if is_ready else "unavailable",
             "database": "connected" if is_ready else "unreachable",
-            "version": "2.0.0",
+            "version": "4.1.0",
         }

@@ -14,6 +14,7 @@ from data.mock_identities import (
     BOB_CONTEXT,
     CHARLIE_CONTEXT,
     DAVE_CONTEXT,
+    EVE_CONTEXT,
 )
 
 ORG_A_ID = ALICE_CONTEXT["org_id"]
@@ -63,6 +64,12 @@ class MockPostgresState:
                 "name": "Org_Admin",
                 "permissions": list(DAVE_CONTEXT["permissions"]),
             },
+            "role-org-b-customer": {
+                "id": "role-org-b-customer",
+                "org_id": ORG_B_ID,
+                "name": "End_Customer",
+                "permissions": list(EVE_CONTEXT["permissions"]),
+            },
         }
 
         self.users: dict[str, dict[str, Any]] = {
@@ -98,6 +105,14 @@ class MockPostgresState:
                 "full_name": DAVE_CONTEXT["full_name"],
                 "is_active": True,
             },
+            EVE_CONTEXT["user_id"]: {
+                "id": EVE_CONTEXT["user_id"],
+                "org_id": ORG_B_ID,
+                "role_id": "role-org-b-customer",
+                "email": EVE_CONTEXT["email"],
+                "full_name": EVE_CONTEXT["full_name"],
+                "is_active": True,
+            },
         }
 
         self.customers: dict[str, dict[str, Any]] = {
@@ -114,7 +129,7 @@ class MockPostgresState:
             ORG_B_CUSTOMER_ID: {
                 "id": ORG_B_CUSTOMER_ID,
                 "org_id": ORG_B_ID,
-                "user_id": None,
+                "user_id": EVE_CONTEXT["user_id"],
             },
         }
 

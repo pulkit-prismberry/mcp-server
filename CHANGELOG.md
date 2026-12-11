@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.1.0] - 2026-12-11 (Team Contract v4.1 Alignment)
+
+### Added
+- **Async PostgreSQL Connection Pooling (`db/connection.py`, `server.py`, `config.py`):** Replaced per-request connections with `psycopg_pool.AsyncConnectionPool` (`DB_POOL_MIN_SIZE=1`, `DB_POOL_SIZE=5`), loop-safe lock binding across event loops, non-blocking startup prewarm + graceful shutdown (`_serve`), and session timing telemetry.
+- **Zero-JWT Meta `context` Propagation (`utils/auth.py`, `utils/rbac.py`):** Added out-of-band `context` extraction from MCP `_meta["context"]` / HTTP `X-User-Context` with strict UUID/`permissions`/`is_active` validation and optional `INTERNAL_SERVICE_KEY` enforcement, keeping Lean Bearer JWT compatibility intact.
+- **Contract v4.1 Ticket & Conversation Tools (`tools/tickets.py`, `services/ticket_service.py`, `db/ticket_repository.py`):**
+  - Added `get_internal_notes` (`ticket.note:read` strictly enforced).
+  - Added `add_ticket_message` (`customer`/`support_agent`/`ai_agent`/`system` role rules, nullable `sender_id` for `ai_agent`/`system`, automatic `tickets.first_response_at` update).
+  - Included chronological public `messages` in `get_ticket_details` in a single correlated `json_agg` query.
+- **Operation-Level Idempotency:** Added optional `idempotency_key` support (via tool argument or `_meta["idempotency_key"]` / HTTP `Idempotency-Key`) backed by PostgreSQL `pg_advisory_xact_lock` + `audit_logs` across `create_ticket`, `update_ticket_status`, `add_internal_note`, and `add_ticket_message`.
+- **Hybrid Billing Authority (`services/billing_client.py`, `services/ticket_service.py`):** Added `BACKEND_URL` / `REFUND_EXECUTION_MODE` (`auto` | `backend` | `database`) routing for `issue_refund` (`POST /api/v1/internal/invoices/{id}/refund` with `X-Internal-Service-Key` for `<= $100.00`, `/api/v1/invoices/{id}/refund` with Bearer JWT, `REQUIRES_APPROVAL` for `> $100.00`), plus live DB `users.is_active` & `role_permissions` re-checks in database fallback mode.
+
+### Changed
+- Synced `BOB_CONTEXT` in `data/mock_identities.py` with `support_ai-backend/app/scripts/seed.py` (includes `refund.issue`, `kb.read:public`, `kb.read:internal_staff`) and added `EVE_CONTEXT`.
+- Prevented `_resolve_forward_token()` from minting synthetic fallback JWTs when callers authenticate with zero-JWT `context`.
+- Bumped `check_health()` version string to `"4.1.0"` and updated [CONTRACTS.md](CONTRACTS.md), [README.md](README.md), [DEVELOPER_NOTES.md](DEVELOPER_NOTES.md), and [MCP_TOOLS_CATALOG.md](MCP_TOOLS_CATALOG.md).
+
+---
+
 ## [3.2.2] - 2026-11-26 (Contract v3.0 Audit Fixes)
 
 ### Fixed

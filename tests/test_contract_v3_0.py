@@ -140,7 +140,7 @@ class TestContractV30HealthProbes(unittest.IsolatedAsyncioTestCase):
         health = await check_health()
         self.assertEqual(health["status"], "available")
         self.assertEqual(health["database"], "connected")
-        self.assertEqual(health["version"], "2.0.0")
+        self.assertEqual(health["version"], "4.1.0")
 
 
 class TestContractV30RBACAndCanonicalPermissions(unittest.TestCase):
@@ -263,8 +263,8 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
             invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
             reason="Customer request",
-            idempotency_key="idemp_bob_refund_v3",
-            ctx=self.bob_ctx,
+            idempotency_key="idemp_charlie_refund_v3",
+            ctx=self.charlie_ctx,
         )
         self.assertFalse(res1.get("success"))
         self.assertEqual(res1["error"]["code"], "FORBIDDEN")

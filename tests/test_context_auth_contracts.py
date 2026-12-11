@@ -257,17 +257,28 @@ class TestRBACAndTenantIsolation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_role_based_action_refund_permissions(self):
-        """Bob (Support Agent) cannot issue refund; Alice (Org Admin) can with approval token."""
+        """Customer and restricted staff lacking refund.issue get FORBIDDEN; Bob/Alice with perm succeed."""
+        charlie_ctx = make_auth_context(self.charlie_token)
+        res_charlie = await issue_refund(
+            invoice_id=CHARLIE_INVOICE_ID,
+            amount="50.00",
+            reason="Unauthorized customer refund",
+            idempotency_key="idemp_rbac_check_1",
+            ctx=charlie_ctx,
+        )
+        self.assertFalse(res_charlie["success"])
+        self.assertEqual(res_charlie["error"]["code"], "FORBIDDEN")
+
         bob_ctx = make_auth_context(self.bob_token)
         res_bob = await issue_refund(
             invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
-            reason="Customer credit",
-            idempotency_key="idemp_rbac_check_1",
+            reason="Support agent small refund",
+            idempotency_key="idemp_rbac_check_bob",
             ctx=bob_ctx,
         )
-        self.assertFalse(res_bob["success"])
-        self.assertEqual(res_bob["error"]["code"], "FORBIDDEN")
+        self.assertTrue(res_bob["success"], res_bob)
+        self.assertEqual(res_bob["data"]["refunded_amount"], "50.00")
 
         alice_ctx = make_auth_context(self.alice_token)
         hmac_tok = generate_approval_hmac(

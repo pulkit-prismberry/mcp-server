@@ -282,7 +282,10 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
         DatabaseManager.set_connection_factory(None)
 
     async def test_live_db_refund_rejects_stale_context_on_revoked_perm_or_disabled_user(self):
-        # Simulate stale v4.1 queued context claiming refund.issue while live DB lacks/revoked it
+        # Revoke refund.issue in DB while stale v4.1 queued context still claims refund.issue
+        self.state.roles["role-org-a-agent"]["permissions"] = [
+            p for p in self.state.roles["role-org-a-agent"]["permissions"] if p != "refund.issue"
+        ]
         stale_bob_ctx = make_auth_context(
             context={**BOB_CONTEXT, "permissions": ["ticket.read:org", "refund.issue"]}
         )

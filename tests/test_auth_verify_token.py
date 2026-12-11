@@ -182,18 +182,21 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
     async def test_tool_invocation_resolves_live_db_permissions_on_change(self):
         bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
 
-        # 1. Initially Bob lacks refund.issue in DB role_permissions
+        # 1. Revoke refund.issue from Bob's role in DB -> takes effect immediately
+        self.db_state.roles["role-org-a-agent"]["permissions"] = [
+            p for p in self.db_state.roles["role-org-a-agent"]["permissions"] if p != "refund.issue"
+        ]
         res_denied = await issue_refund(
             CHARLIE_INVOICE_ID,
             "25.00",
-            "Before DB permission grant",
+            "After DB permission revoke",
             "idemp-db-perm-before",
             ctx=make_auth_context(bob_tok),
         )
         self.assertFalse(res_denied["success"])
         self.assertEqual(res_denied["error"]["code"], "FORBIDDEN")
 
-        # 2. Update role permissions directly in DB -> takes effect immediately on next tool call
+        # 2. Restore role permission directly in DB -> takes effect immediately on next tool call
         self.db_state.roles["role-org-a-agent"]["permissions"].append("refund.issue")
         res_allowed = await issue_refund(
             CHARLIE_INVOICE_ID,

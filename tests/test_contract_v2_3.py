@@ -94,7 +94,7 @@ class TestContractV23HealthProbe(unittest.IsolatedAsyncioTestCase):
         health = await check_health()
         self.assertEqual(health["status"], "available")
         self.assertEqual(health["database"], "connected")
-        self.assertEqual(health["version"], "2.0.0")
+        self.assertEqual(health["version"], "4.1.0")
 
 
 class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
@@ -284,13 +284,13 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         DatabaseManager.set_connection_factory(None)
 
-    async def test_support_agent_forbidden(self):
+    async def test_customer_forbidden_on_refund(self):
         res = await issue_refund(
             invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
             reason="Customer request",
-            idempotency_key="idemp_bob_refund",
-            ctx=self.bob_ctx,
+            idempotency_key="idemp_charlie_refund",
+            ctx=make_auth_context(generate_jwt(CHARLIE_CONTEXT, lean=True)),
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")

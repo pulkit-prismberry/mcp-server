@@ -1,8 +1,7 @@
-"""Deterministic test identities mandated by Team Contract v3.1 Locked (Section 1).
+"""Deterministic test identities mandated by Team Contract v4.1 Locked (Section 1).
 
-Used strictly for local unit tests, database seeding, and offline dev mode
-(`VERIFY_TOKEN_MODE=local`). In production (`VERIFY_TOKEN_MODE=remote`), all
-user context is resolved dynamically from the backend `GET /api/v1/auth/me` endpoint.
+Used for local unit tests, live MCP client testing, and offline dev mode
+(`VERIFY_TOKEN_MODE=local`). Matches support_ai-backend/app/scripts/seed.py.
 """
 from typing import Any
 
@@ -33,6 +32,9 @@ IDENTITIES: dict[str, dict[str, Any]] = {
             "ticket.status:update",
             "ticket.note:read",
             "ticket.note:write",
+            "refund.issue",
+            "kb.read:public",
+            "kb.read:internal_staff",
             # Legacy aliases for backward compatibility
             "tickets:read",
             "tickets:update",
@@ -53,6 +55,7 @@ IDENTITIES: dict[str, dict[str, Any]] = {
         "permissions": [
             "ticket.read:own",
             "ticket.write:own",
+            "kb.read:public",
             # Legacy aliases for backward compatibility
             "tickets:read_own",
             "tickets:create",
@@ -76,12 +79,30 @@ IDENTITIES: dict[str, dict[str, Any]] = {
         "email": "dave@orgb.com",
         "is_active": True,
     },
+    "eve": {
+        "user_id": "eeeeeee1-1111-1111-1111-111111111111",
+        "id": "eeeeeee1-1111-1111-1111-111111111111",
+        "customer_id": "eeeeeee2-2222-2222-2222-222222222222",
+        "org_id": "22222222-2222-2222-2222-222222222222",
+        "org_name": "Org B",
+        "role": "End_Customer",
+        "permissions": [
+            "ticket.read:own",
+            "ticket.write:own",
+            "kb.read:public",
+        ],
+        "authorized_kb_tiers": ["public"],
+        "full_name": "Eve Customer",
+        "email": "eve@customer-b.com",
+        "is_active": True,
+    },
 }
 
 ALICE_CONTEXT = IDENTITIES["alice"]
 BOB_CONTEXT = IDENTITIES["bob"]
 CHARLIE_CONTEXT = IDENTITIES["charlie"]
 DAVE_CONTEXT = IDENTITIES["dave"]
+EVE_CONTEXT = IDENTITIES["eve"]
 
 IDENTITIES_BY_USER_ID: dict[str, dict[str, Any]] = {
     identity["user_id"]: identity
