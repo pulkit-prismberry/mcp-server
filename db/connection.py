@@ -1,14 +1,17 @@
-"""Async PostgreSQL connection management with RLS tenant context and SSL support."""
+"""Async PostgreSQL connection pooling with RLS tenant context and SSL support."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
+from time import perf_counter
 from typing import Any, AsyncIterator, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 from config import BASE_DIR, settings
 
@@ -66,9 +69,14 @@ def build_conninfo(
 
 
 class DatabaseManager:
-    """Central PostgreSQL async connection manager for direct DB queries (no Backend API)."""
+    """Pooled async PostgreSQL connection manager for direct DB queries with per-tx RLS."""
 
     _connection_factory: Optional[Callable[[], Any]] = None
+    _pool: Optional[AsyncConnectionPool] = None
+    _pool_loop: Optional[asyncio.AbstractEventLoop] = None
+    _pool_conninfo: Optional[str] = None
+    _pool_lock: Optional[asyncio.Lock] = None
+    _pool_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
     @classmethod
     def set_connection_factory(cls, factory: Optional[Callable[[], Any]]) -> None:
@@ -86,9 +94,115 @@ class DatabaseManager:
         return cls._connection_factory is not None or bool((settings.DATABASE_URL or "").strip())
 
     @classmethod
+    def _get_loop_lock(cls) -> asyncio.Lock:
+        """Return an asyncio.Lock bound cleanly to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            cls._pool_lock is None
+            or cls._pool_lock_loop is None
+            or cls._pool_lock_loop is not loop
+            or cls._pool_lock_loop.is_closed()
+        ):
+            cls._pool_lock = asyncio.Lock()
+            cls._pool_lock_loop = loop
+        return cls._pool_lock
+
+    @classmethod
+    async def _close_pool_instance(
+        cls,
+        pool: Optional[AsyncConnectionPool],
+        pool_loop: Optional[asyncio.AbstractEventLoop],
+        current_loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        if pool is None or pool.closed:
+            return
+        if pool_loop is current_loop:
+            await pool.close()
+
+    @classmethod
+    async def _get_pool(cls, *, wait: bool = True) -> AsyncConnectionPool:
+        """Lazily initialize the shared AsyncConnectionPool on the active event loop."""
+        loop = asyncio.get_running_loop()
+        conninfo = build_conninfo()
+        if (
+            cls._pool is not None
+            and cls._pool_loop is loop
+            and cls._pool_conninfo == conninfo
+            and not cls._pool.closed
+        ):
+            return cls._pool
+
+        async with cls._get_loop_lock():
+            conninfo = build_conninfo()
+            if (
+                cls._pool is not None
+                and cls._pool_loop is loop
+                and cls._pool_conninfo == conninfo
+                and not cls._pool.closed
+            ):
+                return cls._pool
+
+            stale_pool = cls._pool
+            stale_loop = cls._pool_loop
+            cls._pool = None
+            cls._pool_loop = None
+            cls._pool_conninfo = None
+            await cls._close_pool_instance(stale_pool, stale_loop, loop)
+
+            timeout = max(1.0, float(settings.DB_CONNECT_TIMEOUT))
+            max_size = max(1, int(settings.DB_POOL_SIZE))
+            min_size = max(1, min(int(settings.DB_POOL_MIN_SIZE), max_size))
+
+            pool = AsyncConnectionPool(
+                conninfo=conninfo,
+                kwargs={"connect_timeout": max(1, int(timeout)), "row_factory": dict_row},
+                min_size=min_size,
+                max_size=max_size,
+                timeout=timeout,
+                max_idle=300,
+                max_lifetime=1800,
+                open=False,
+            )
+            try:
+                await pool.open(wait=wait, timeout=timeout)
+            except BaseException:
+                await pool.close()
+                raise
+
+            cls._pool = pool
+            cls._pool_loop = loop
+            cls._pool_conninfo = conninfo
+            return pool
+
+    @classmethod
+    async def initialize_pool(cls, *, wait: bool = False) -> None:
+        """Startup hook to prewarm the connection pool before serving MCP tool calls."""
+        if cls._connection_factory is not None:
+            return
+        try:
+            await cls._get_pool(wait=wait)
+        except DatabaseUnavailableError:
+            raise
+        except (PoolTimeout, PoolClosed, psycopg.Error, TimeoutError, OSError) as exc:
+            logger.warning("PostgreSQL pool initialization failed (%s)", type(exc).__name__)
+            raise DatabaseUnavailableError(f"Database pool initialization failed: {exc}") from exc
+
+    @classmethod
+    async def close_pool(cls) -> None:
+        """Gracefully close the active pool on shutdown on the same event loop."""
+        loop = asyncio.get_running_loop()
+        async with cls._get_loop_lock():
+            pool = cls._pool
+            pool_loop = cls._pool_loop
+            cls._pool = None
+            cls._pool_loop = None
+            cls._pool_conninfo = None
+        await cls._close_pool_instance(pool, pool_loop, loop)
+
+    @classmethod
     @asynccontextmanager
     async def session(cls, org_id: Optional[str] = None) -> AsyncIterator[Any]:
-        """Yield an async DB cursor inside a transaction with optional `app.current_org_id` RLS set."""
+        """Borrow a pooled connection for one transaction with local `app.current_org_id` RLS set."""
         if cls._connection_factory is not None:
             conn_cm = cls._connection_factory()
             async with conn_cm as conn:
@@ -102,22 +216,11 @@ class DatabaseManager:
                         yield cur
             return
 
-        conninfo = build_conninfo()
+        start = perf_counter()
         try:
-            conn = await psycopg.AsyncConnection.connect(
-                conninfo,
-                connect_timeout=int(settings.DB_CONNECT_TIMEOUT),
-                row_factory=dict_row,
-            )
-        except (psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, OSError) as exc:
-            logger.warning("PostgreSQL connection error: %s", exc)
-            raise DatabaseUnavailableError(f"Database connection failed: {exc}") from exc
-        except psycopg.Error as exc:
-            logger.warning("PostgreSQL connection configuration error: %s", exc)
-            raise DatabaseUnavailableError(f"Database unavailable: {exc}") from exc
-
-        try:
-            async with conn:
+            pool = await cls._get_pool(wait=True)
+            async with pool.connection() as conn:
+                acquired = perf_counter()
                 async with conn.transaction():
                     async with conn.cursor() as cur:
                         if org_id is not None:
@@ -125,12 +228,32 @@ class DatabaseManager:
                                 "SELECT set_config('app.current_org_id', %s, true)",
                                 (str(org_id),),
                             )
+                        context_ready = perf_counter()
                         yield cur
+                        body_done = perf_counter()
+            end = perf_counter()
+            logger.info(
+                "DB session: acquire=%.2fms setup=%.2fms work=%.2fms cleanup=%.2fms total=%.2fms",
+                (acquired - start) * 1000,
+                (context_ready - acquired) * 1000,
+                (body_done - context_ready) * 1000,
+                (end - body_done) * 1000,
+                (end - start) * 1000,
+            )
         except DatabaseUnavailableError:
             raise
-        except (psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, OSError) as exc:
-            logger.warning("PostgreSQL execution transport error: %s", exc)
-            raise DatabaseUnavailableError(f"Database connection interrupted: {exc}") from exc
+        except (PoolTimeout, PoolClosed, psycopg.OperationalError, psycopg.InterfaceError, TimeoutError, OSError) as exc:
+            logger.warning("PostgreSQL session unavailable (%s): %s", type(exc).__name__, exc)
+            raise DatabaseUnavailableError(f"Database connection failed: {exc}") from exc
+        except psycopg.DataError:
+            raise
+        except psycopg.IntegrityError:
+            raise
+        except psycopg.ProgrammingError:
+            raise
+        except psycopg.Error as exc:
+            logger.warning("PostgreSQL execution error (%s): %s", type(exc).__name__, exc)
+            raise DatabaseUnavailableError(f"Database unavailable: {exc}") from exc
 
     @classmethod
     async def check_readiness(cls) -> dict[str, Any]:
@@ -143,4 +266,5 @@ class DatabaseManager:
                     return {"status": "ready", "database": "connected"}
                 return {"status": "unavailable", "database": "unexpected probe response"}
         except Exception as exc:
+            logger.warning("PostgreSQL readiness failed (%s)", type(exc).__name__)
             return {"status": "unavailable", "database": f"unreachable: {exc}"}

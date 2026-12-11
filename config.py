@@ -28,6 +28,9 @@ class Settings:
     DB_SSL_MODE: str = os.getenv("DB_SSL_MODE", "")
     DB_SSL_ROOT_CERT: str = os.getenv("DB_SSL_ROOT_CERT", "")
     DB_CONNECT_TIMEOUT: float = float(os.getenv("DB_CONNECT_TIMEOUT", "10.0"))
+    # CONTRACTS v4.1 RDS pool budget: keep per-service pool bounded (DB_POOL_SIZE=5)
+    DB_POOL_MIN_SIZE: int = max(1, int(os.getenv("DB_POOL_MIN_SIZE", "1")))
+    DB_POOL_SIZE: int = max(1, int(os.getenv("DB_POOL_SIZE", "5")))
 
     # Token verification mode: 'auto' | 'database' | 'local' ('remote'/'db' map to 'database')
     VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()

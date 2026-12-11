@@ -13,6 +13,8 @@ services:
       - .env
     environment:
       - MCP_SERVER_NAME=Multi-Tenant Support AI
+      - DB_POOL_MIN_SIZE=1
+      - DB_POOL_SIZE=5
       - VERIFY_TOKEN_MODE=database
       - REQUIRE_AUTH_CONTEXT=true
       - JWT_SECRET_KEY=dev-secret-key-change-in-production-min-32-chars

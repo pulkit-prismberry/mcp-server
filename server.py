@@ -6,8 +6,10 @@ import sys
 # Ensure project root is in python path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from config import settings
+from db.connection import DatabaseManager, DatabaseUnavailableError
 from tools import register_tools
 
 # Initialize FastMCP Server
@@ -19,6 +21,24 @@ mcp = FastMCP(
 
 # Register tools modularly
 register_tools(mcp)
+
+
+async def _serve(transport: str) -> None:
+    """Run the MCP transport loop with prewarmed DB pool and clean shutdown."""
+    if DatabaseManager.is_configured():
+        try:
+            await DatabaseManager.initialize_pool(wait=False)
+        except DatabaseUnavailableError:
+            pass
+    try:
+        if transport == "stdio":
+            await mcp.run_stdio_async()
+        elif transport == "sse":
+            await mcp.run_sse_async()
+        else:
+            await mcp.run_streamable_http_async()
+    finally:
+        await DatabaseManager.close_pool()
 
 
 def main() -> None:
@@ -35,7 +55,7 @@ def main() -> None:
 
     mcp.settings.host = args.host
     mcp.settings.port = args.port
-    mcp.run(transport=args.transport)
+    anyio.run(_serve, args.transport)
 
 
 if __name__ == "__main__":
