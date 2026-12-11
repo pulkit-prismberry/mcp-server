@@ -6,10 +6,12 @@ from typing import Any, Callable, Optional
 
 from utils.auth import (
     _REQUEST_BEARER_TOKEN,
+    _REQUEST_IDEMPOTENCY_KEY,
     _REQUEST_VERIFIED_CTX,
     UNTRUSTED_LLM_IDENTITY_FIELDS,
     AuthVerificationError,
     extract_context_from_mcp_context,
+    extract_idempotency_key_from_mcp_context,
     extract_internal_service_key_from_mcp_context,
     extract_token_from_mcp_context,
     has_permission,
@@ -90,7 +92,7 @@ def _prepare_request(
     sig: inspect.Signature,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> tuple[Optional[Any], Optional[str], Optional[str]]:
+) -> tuple[Optional[Any], Optional[str], Optional[str], Optional[str]]:
     """Strip LLM-injected identity kwargs and extract out-of-band auth inputs from Context."""
     stripped_keys = [k for k in UNTRUSTED_LLM_IDENTITY_FIELDS if k in kwargs]
     if stripped_keys:
@@ -110,9 +112,10 @@ def _prepare_request(
     propagated_context = extract_context_from_mcp_context(ctx)
     effective_token = extract_token_from_mcp_context(ctx)
     service_key = extract_internal_service_key_from_mcp_context(ctx)
+    idempotency_key = extract_idempotency_key_from_mcp_context(ctx)
 
     # Caller-supplied kwargs are never trusted; auth comes strictly from out-of-band Context metadata/headers
-    return propagated_context, effective_token, service_key
+    return propagated_context, effective_token, service_key, idempotency_key
 
 
 def _resolve_forward_token(verified_ctx: dict[str, Any], effective_token: Optional[str]) -> Optional[str]:
@@ -139,7 +142,7 @@ def require_permissions(
             @wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    propagated_context, effective_token, service_key = _prepare_request(
+                    propagated_context, effective_token, service_key, idempotency_key = _prepare_request(
                         func.__name__, sig, args, kwargs
                     )
                     verified_ctx = await resolve_verified_user_context_async(
@@ -163,9 +166,11 @@ def require_permissions(
                 forward_token = _resolve_forward_token(verified_ctx, effective_token)
                 ctx_reset = _REQUEST_VERIFIED_CTX.set(verified_ctx)
                 tok_reset = _REQUEST_BEARER_TOKEN.set(forward_token)
+                idemp_reset = _REQUEST_IDEMPOTENCY_KEY.set(idempotency_key)
                 try:
                     return await func(*args, **kwargs)
                 finally:
+                    _REQUEST_IDEMPOTENCY_KEY.reset(idemp_reset)
                     _REQUEST_BEARER_TOKEN.reset(tok_reset)
                     _REQUEST_VERIFIED_CTX.reset(ctx_reset)
 
@@ -174,7 +179,7 @@ def require_permissions(
         @wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
-                propagated_context, effective_token, service_key = _prepare_request(
+                propagated_context, effective_token, service_key, idempotency_key = _prepare_request(
                     func.__name__, sig, args, kwargs
                 )
                 verified_ctx = resolve_verified_user_context(
@@ -198,9 +203,11 @@ def require_permissions(
             forward_token = _resolve_forward_token(verified_ctx, effective_token)
             ctx_reset = _REQUEST_VERIFIED_CTX.set(verified_ctx)
             tok_reset = _REQUEST_BEARER_TOKEN.set(forward_token)
+            idemp_reset = _REQUEST_IDEMPOTENCY_KEY.set(idempotency_key)
             try:
                 return func(*args, **kwargs)
             finally:
+                _REQUEST_IDEMPOTENCY_KEY.reset(idemp_reset)
                 _REQUEST_BEARER_TOKEN.reset(tok_reset)
                 _REQUEST_VERIFIED_CTX.reset(ctx_reset)
 

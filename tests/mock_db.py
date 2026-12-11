@@ -199,6 +199,7 @@ class MockPostgresState:
             },
         }
 
+        self.ticket_messages: list[dict[str, Any]] = []
         self.notes: list[dict[str, Any]] = []
         self.audit_logs: list[dict[str, Any]] = []
 
@@ -213,6 +214,7 @@ class _MockTransaction:
         self._snapshot = {
             "tickets": copy.deepcopy(st.tickets),
             "invoices": copy.deepcopy(st.invoices),
+            "ticket_messages": copy.deepcopy(st.ticket_messages),
             "notes": copy.deepcopy(st.notes),
             "audit_logs": copy.deepcopy(st.audit_logs),
         }
@@ -223,6 +225,7 @@ class _MockTransaction:
             st = self._conn.state
             st.tickets = self._snapshot["tickets"]
             st.invoices = self._snapshot["invoices"]
+            st.ticket_messages = self._snapshot["ticket_messages"]
             st.notes = self._snapshot["notes"]
             st.audit_logs = self._snapshot["audit_logs"]
         self._conn.rls_org_id = None
@@ -268,6 +271,10 @@ class _MockCursor:
             if self._conn.rls_org_id:
                 st.rls_org_history.append(self._conn.rls_org_id)
             self._rows = [{"set_config": self._conn.rls_org_id}]
+            return
+
+        if norm_sql.startswith("SELECT pg_advisory_xact_lock("):
+            self._rows = [{"pg_advisory_xact_lock": ""}]
             return
 
         # Auth queries
@@ -320,13 +327,25 @@ class _MockCursor:
                 self._rows = [{"id": t["id"]}]
             return
 
+        def _ticket_with_messages(ticket_obj: dict[str, Any]) -> dict[str, Any]:
+            rec = dict(ticket_obj)
+            if "AS messages" in norm_sql:
+                msgs = [
+                    dict(m)
+                    for m in st.ticket_messages
+                    if m["ticket_id"] == ticket_obj["id"] and m["org_id"] == ticket_obj["org_id"]
+                ]
+                msgs.sort(key=lambda m: m["created_at"])
+                rec["messages"] = msgs
+            return rec
+
         if "FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s" in norm_sql:
             tid, oid, cid = str(params[0]), str(params[1]), str(params[2])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 return
             t = st.tickets.get(tid)
             if t and t["org_id"] == oid and t["customer_id"] == cid:
-                self._rows = [dict(t)]
+                self._rows = [_ticket_with_messages(t)]
             return
 
         if "FROM tickets WHERE id = %s AND org_id = %s" in norm_sql:
@@ -335,7 +354,7 @@ class _MockCursor:
                 return
             t = st.tickets.get(tid)
             if t and t["org_id"] == oid:
-                self._rows = [dict(t)]
+                self._rows = [_ticket_with_messages(t)]
             return
 
         if "FROM tickets WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
@@ -427,6 +446,29 @@ class _MockCursor:
                 self._rows = [dict(t)]
             return
 
+        if norm_sql.startswith("UPDATE tickets SET first_response_at = "):
+            tid, oid = str(params[0]), str(params[1])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(tid)
+            if t and t["org_id"] == oid:
+                now = datetime.now(timezone.utc)
+                if t["first_response_at"] is None:
+                    t["first_response_at"] = now
+                t["updated_at"] = now
+            return
+
+        if "FROM ticket_notes WHERE ticket_id = %s AND org_id = %s" in norm_sql:
+            tid, oid, limit, offset = str(params[0]), str(params[1]), int(params[2]), int(params[3])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            matches = [
+                dict(n) for n in st.notes if n["ticket_id"] == tid and n["org_id"] == oid
+            ]
+            matches.sort(key=lambda n: n["created_at"])
+            self._rows = matches[offset : offset + limit]
+            return
+
         if norm_sql.startswith("INSERT INTO ticket_notes "):
             note_id, oid, tid, author_id, note_text = params
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -444,15 +486,37 @@ class _MockCursor:
             self._rows = [dict(rec)]
             return
 
+        if norm_sql.startswith("INSERT INTO ticket_messages "):
+            msg_id, oid, tid, sender_type, sender_id, body = params
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                raise RuntimeError("RLS violation on ticket_messages insert")
+            now = datetime.now(timezone.utc)
+            rec = {
+                "id": str(msg_id),
+                "org_id": str(oid),
+                "ticket_id": str(tid),
+                "sender_type": str(sender_type),
+                "sender_id": str(sender_id) if sender_id is not None else None,
+                "body": body,
+                "created_at": now,
+            }
+            st.ticket_messages.append(rec)
+            self._rows = [dict(rec)]
+            return
+
         # Audit log idempotency / approval replay checks
         if "FROM audit_logs" in norm_sql and "details->>'idempotency_key' = %s" in norm_sql:
-            oid, idemp = str(params[0]), str(params[1])
+            if len(params) == 3:
+                oid, action_val, idemp = str(params[0]), str(params[1]), str(params[2])
+            else:
+                oid, idemp = str(params[0]), str(params[1])
+                action_val = "refund.issue"
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 return
             for entry in st.audit_logs:
                 if (
                     entry["org_id"] == oid
-                    and entry["action"] == "refund.issue"
+                    and entry["action"] == action_val
                     and (entry.get("details") or {}).get("idempotency_key") == idemp
                 ):
                     self._rows = [dict(entry)]
@@ -495,17 +559,20 @@ class _MockCursor:
             return
 
         if norm_sql.startswith("INSERT INTO audit_logs "):
-            audit_id, oid, actor_id, inv_id, details_json = params
+            audit_id, oid, actor_id, res_id, details_json = params
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 raise RuntimeError("RLS violation on audit_logs insert")
+            m = re.search(r"VALUES\s*\([^,]+,\s*[^,]+,\s*[^,]+,\s*'([^']+)'\s*,\s*'([^']+)'", norm_sql)
+            action_name = m.group(1) if m else "refund.issue"
+            resource_type = m.group(2) if m else "invoices"
             details = json.loads(details_json) if isinstance(details_json, str) else dict(details_json)
             entry = {
                 "id": str(audit_id),
                 "org_id": str(oid),
-                "actor_id": str(actor_id),
-                "action": "refund.issue",
-                "resource_type": "invoices",
-                "resource_id": str(inv_id),
+                "actor_id": str(actor_id) if actor_id is not None else None,
+                "action": action_name,
+                "resource_type": resource_type,
+                "resource_id": str(res_id) if res_id is not None else None,
                 "details": details,
                 "created_at": datetime.now(timezone.utc),
             }

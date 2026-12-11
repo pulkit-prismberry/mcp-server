@@ -122,6 +122,26 @@ async def run_mcp_tests():
             txt5 = res5.content[0].text if res5.content else "{}"
             print(txt5)
             _assert_code(txt5, True)
+            print("\n--------------------------------------------------\n")
+
+            print("[Test 6] Calling 'get_internal_notes' with Charlie (403) and Alice (200) via v4.1 meta context:")
+            res6a = await session.call_tool(
+                "get_internal_notes",
+                arguments={"ticket_id": CHARLIE_TICKET_ID},
+                meta={"context": CHARLIE_CONTEXT},
+            )
+            txt6a = res6a.content[0].text if res6a.content else "{}"
+            print(txt6a)
+            _assert_code(txt6a, False, "FORBIDDEN")
+
+            res6b = await session.call_tool(
+                "get_internal_notes",
+                arguments={"ticket_id": CHARLIE_TICKET_ID},
+                meta={"context": ALICE_CONTEXT},
+            )
+            txt6b = res6b.content[0].text if res6b.content else "{}"
+            print(txt6b)
+            _assert_code(txt6b, True)
             print("\n==================================================")
             print("        All MCP Server tests completed!           ")
             print("==================================================")

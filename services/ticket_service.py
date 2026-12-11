@@ -1,4 +1,4 @@
-"""Service layer executing all 6 canonical MCP tools directly against PostgreSQL."""
+"""Service layer executing all canonical MCP tools directly against PostgreSQL."""
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
@@ -9,6 +9,7 @@ from db.connection import DatabaseManager
 from db.ticket_repository import TicketRepository
 from utils.auth import (
     AuthVerificationError,
+    get_request_idempotency_key,
     has_permission,
     resolve_verified_user_context_async,
 )
@@ -21,6 +22,13 @@ VALID_STATUSES = {"open", "in_progress", "resolved", "closed"}
 VALID_CATEGORIES = {"billing", "technical", "account", "general", "product", "security"}
 VALID_PRIORITIES = {"low", "medium", "high", "urgent"}
 VALID_CHANNELS = {"web", "chat", "email", "phone"}
+VALID_SENDER_TYPES = {"customer", "support_agent", "ai_agent", "system"}
+
+
+def _resolve_idempotency_key(idempotency_key: Optional[str]) -> Optional[str]:
+    if isinstance(idempotency_key, str) and idempotency_key.strip():
+        return idempotency_key.strip()
+    return get_request_idempotency_key()
 
 
 async def _resolve_caller(
@@ -124,6 +132,7 @@ class TicketService:
         customer_id: Optional[str] = None,
         channel: str = "web",
         product_name: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -170,6 +179,8 @@ class TicketService:
             priority=norm_priority,
             channel=norm_channel,
             product_name=clean_product,
+            actor_id=ctx["user_id"],
+            idempotency_key=_resolve_idempotency_key(idempotency_key),
         )
 
     # -----------------------------------------------------------------------
@@ -182,6 +193,7 @@ class TicketService:
         ticket_id: Any,
         status: str,
         reason: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -229,10 +241,50 @@ class TicketService:
             org_id=ctx["org_id"],
             can_update_status=can_update_status,
             caller_customer_id=ctx.get("customer_id"),
+            actor_id=ctx["user_id"],
+            idempotency_key=_resolve_idempotency_key(idempotency_key),
         )
 
     # -----------------------------------------------------------------------
-    # Tool 5: add_internal_note
+    # Tool 5: get_internal_notes
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    async def get_internal_notes(
+        cls,
+        ticket_id: Any,
+        limit: int = 50,
+        offset: int = 0,
+        user_context: Optional[Any] = None,
+        session_token: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve staff-only internal notes for a ticket directly from PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        if auth_err:
+            return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.note:read",
+            tool_name="get_internal_notes",
+            message="Only staff with 'ticket.note:read' permission can read internal notes.",
+        )
+        if denied is not None:
+            return denied
+
+        tid = str(ticket_id).strip()
+        if not tid:
+            return error_response("VALIDATION_ERROR", "Ticket ID is required.")
+
+        return await TicketRepository.get_internal_notes(
+            tid,
+            org_id=ctx["org_id"],
+            limit=limit,
+            offset=offset,
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 6: add_internal_note
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -240,6 +292,7 @@ class TicketService:
         cls,
         ticket_id: Any,
         note: str,
+        idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -270,6 +323,73 @@ class TicketService:
             note=clean_note,
             org_id=ctx["org_id"],
             author_id=ctx["user_id"],
+            idempotency_key=_resolve_idempotency_key(idempotency_key),
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 7: add_ticket_message
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    async def add_ticket_message(
+        cls,
+        ticket_id: Any,
+        body: str,
+        sender_type: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        user_context: Optional[Any] = None,
+        session_token: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Post a public ticket dialogue message directly in PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        if auth_err:
+            return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.write:org",
+            "ticket.write:own",
+            tool_name="add_ticket_message",
+        )
+        if denied is not None:
+            return denied
+
+        tid = str(ticket_id).strip()
+        if not tid:
+            return error_response("VALIDATION_ERROR", "Ticket ID is required.")
+
+        clean_body = body.strip() if isinstance(body, str) else ""
+        if not clean_body:
+            return error_response("VALIDATION_ERROR", "Message body cannot be empty.")
+
+        is_staff_write = has_permission(ctx, "ticket.write:org") or has_permission(ctx, "ticket.status:update")
+        if sender_type is not None and str(sender_type).strip():
+            norm_sender = str(sender_type).strip().lower()
+        else:
+            norm_sender = "support_agent" if is_staff_write else "customer"
+
+        if norm_sender not in VALID_SENDER_TYPES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid sender_type '{sender_type}'. Must be one of: {', '.join(sorted(VALID_SENDER_TYPES))}",
+            )
+
+        if not is_staff_write and norm_sender != "customer":
+            return error_response("FORBIDDEN", "Customers may only post 'customer' messages on their own tickets.")
+
+        sender_id = None if norm_sender in {"ai_agent", "system"} else ctx["user_id"]
+        is_staff_access = is_staff_write or has_permission(ctx, "ticket.read:org")
+
+        return await TicketRepository.add_ticket_message(
+            tid,
+            body=clean_body,
+            sender_type=norm_sender,
+            sender_id=sender_id,
+            actor_id=ctx["user_id"],
+            org_id=ctx["org_id"],
+            is_staff_access=is_staff_access,
+            caller_customer_id=ctx.get("customer_id"),
+            idempotency_key=_resolve_idempotency_key(idempotency_key),
         )
 
     # -----------------------------------------------------------------------

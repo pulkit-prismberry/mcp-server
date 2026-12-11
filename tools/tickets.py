@@ -1,4 +1,4 @@
-"""The 6 Canonical MCP Tools querying PostgreSQL directly (no Backend HTTP API)."""
+"""Canonical MCP Tools querying PostgreSQL directly (Contract v4.1)."""
 from typing import Annotated, Any, Optional, Union
 from mcp.server.fastmcp import Context
 from pydantic import Field
@@ -62,6 +62,7 @@ async def create_ticket(
     channel: Annotated[Optional[str], Field(default="web", description="Intake channel: 'web', 'chat', 'email', 'phone'.")] = "web",
     product_name: Annotated[Optional[str], Field(default=None, description="Optional product name context.")] = None,
     invoice_id: Annotated[Optional[str], Field(default=None, description="Deprecated compatibility field.")] = None,
+    idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Create a new support ticket directly in PostgreSQL."""
@@ -69,7 +70,7 @@ async def create_ticket(
         ticket_title = (title or subject or "").strip()
         if len(ticket_title) < 3:
             return error_response("VALIDATION_ERROR", "Ticket title must be at least 3 characters.")
- 
+
         return await TicketService.create_ticket(
             title=ticket_title,
             description=description,
@@ -78,6 +79,7 @@ async def create_ticket(
             customer_id=customer_id,
             channel=channel or "web",
             product_name=product_name,
+            idempotency_key=idempotency_key,
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to create ticket: {exc}")
@@ -88,6 +90,7 @@ async def update_ticket_status(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     status: Annotated[str, Field(description="New status ('open', 'in_progress', 'resolved', 'closed').")],
     reason: Annotated[Optional[str], Field(default=None, description="Optional resolution/transition explanation.")] = None,
+    idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Update ticket status directly in PostgreSQL."""
@@ -96,11 +99,33 @@ async def update_ticket_status(
             ticket_id=ticket_id,
             status=status,
             reason=reason,
+            idempotency_key=idempotency_key,
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to update ticket status: {exc}")
- 
- 
+
+
+@require_permissions(
+    "ticket.note:read",
+    message="Only staff with 'ticket.note:read' permission can read internal notes.",
+)
+async def get_internal_notes(
+    ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
+    limit: Annotated[Optional[int], Field(default=50, ge=1, le=100, description="Max notes to return (default: 50).")] = 50,
+    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Retrieve staff-only internal notes directly from PostgreSQL."""
+    try:
+        return await TicketService.get_internal_notes(
+            ticket_id=ticket_id,
+            limit=limit or 50,
+            offset=offset or 0,
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to retrieve internal notes: {exc}")
+
+
 @require_permissions(
     "ticket.note:write",
     message="Only staff with 'ticket.note:write' permission can add internal notes.",
@@ -108,6 +133,7 @@ async def update_ticket_status(
 async def add_internal_note(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     note: Annotated[str, Field(min_length=1, max_length=10000, description="Internal staff-only note text.")],
+    idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Add a staff-only internal note directly in PostgreSQL."""
@@ -115,9 +141,30 @@ async def add_internal_note(
         return await TicketService.add_internal_note(
             ticket_id=ticket_id,
             note=note,
+            idempotency_key=idempotency_key,
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to add internal note: {exc}")
+
+
+@require_permissions("ticket.write:org", "ticket.write:own")
+async def add_ticket_message(
+    ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
+    body: Annotated[str, Field(min_length=1, max_length=10000, description="Public dialogue message body.")],
+    sender_type: Annotated[Optional[str], Field(default=None, description="Sender type: 'customer', 'support_agent', 'ai_agent', or 'system'.")] = None,
+    idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Post a public conversation message to a ticket directly in PostgreSQL."""
+    try:
+        return await TicketService.add_ticket_message(
+            ticket_id=ticket_id,
+            body=body,
+            sender_type=sender_type,
+            idempotency_key=idempotency_key,
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to add ticket message: {exc}")
  
  
 @require_permissions(
@@ -161,12 +208,14 @@ async def check_readiness() -> dict[str, Any]:
  
  
 def register_ticket_tools(mcp: Any) -> None:
-    """Register all Contract v3.0 Locked canonical tools with the FastMCP server instance."""
+    """Register all Contract v4.1 canonical tools and probes with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
     mcp.tool()(search_tickets)
     mcp.tool()(create_ticket)
     mcp.tool()(update_ticket_status)
+    mcp.tool()(get_internal_notes)
     mcp.tool()(add_internal_note)
+    mcp.tool()(add_ticket_message)
     mcp.tool()(issue_refund)
     mcp.tool()(check_health)
     mcp.tool()(check_liveness)

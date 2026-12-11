@@ -27,6 +27,11 @@ _REQUEST_BEARER_TOKEN: ContextVar[Optional[str]] = ContextVar(
     default=None,
 )
 
+_REQUEST_IDEMPOTENCY_KEY: ContextVar[Optional[str]] = ContextVar(
+    "_REQUEST_IDEMPOTENCY_KEY",
+    default=None,
+)
+
 UNTRUSTED_LLM_IDENTITY_FIELDS: frozenset[str] = frozenset(
     {
         "org_id",
@@ -50,6 +55,11 @@ def strip_untrusted_identity_fields(payload: dict[str, Any]) -> dict[str, Any]:
 def get_request_bearer_token() -> Optional[str]:
     """Return the verified bearer token for the current tool execution context."""
     return _REQUEST_BEARER_TOKEN.get()
+
+
+def get_request_idempotency_key() -> Optional[str]:
+    """Return the out-of-band idempotency key from MCP metadata/headers, if any."""
+    return _REQUEST_IDEMPOTENCY_KEY.get()
 
 
 def normalize_bearer_token(token: Optional[str]) -> Optional[str]:
@@ -1068,21 +1078,41 @@ def extract_context_from_mcp_context(ctx: Optional[Any]) -> Optional[dict[str, A
     raise AuthVerificationError("Propagated caller context has unsupported type.", code="UNAUTHORIZED")
 
 
-def extract_internal_service_key_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
-    """Extract optional X-Internal-Service-Key from FastMCP Context _meta or HTTP headers."""
+def _extract_string_from_mcp_context(
+    ctx: Optional[Any],
+    *,
+    meta_keys: tuple[str, ...],
+    header_keys: tuple[str, ...],
+) -> Optional[str]:
+    """Extract the first non-empty string value from MCP Context _meta or HTTP headers."""
     meta, headers = _extract_meta_and_headers(ctx)
     if meta is not None:
-        val = _lookup_container_value(
-            meta,
-            ("internal_service_key", "x_internal_service_key", "x-internal-service-key", "X-Internal-Service-Key"),
-        )
+        val = _lookup_container_value(meta, meta_keys)
         if isinstance(val, str) and val.strip():
             return val.strip()
     if headers is not None:
-        val = _lookup_container_value(headers, ("x-internal-service-key", "X-Internal-Service-Key"))
+        val = _lookup_container_value(headers, header_keys)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return None
+
+
+def extract_internal_service_key_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
+    """Extract optional X-Internal-Service-Key from FastMCP Context _meta or HTTP headers."""
+    return _extract_string_from_mcp_context(
+        ctx,
+        meta_keys=("internal_service_key", "x_internal_service_key", "x-internal-service-key", "X-Internal-Service-Key"),
+        header_keys=("x-internal-service-key", "X-Internal-Service-Key"),
+    )
+
+
+def extract_idempotency_key_from_mcp_context(ctx: Optional[Any]) -> Optional[str]:
+    """Extract optional operation idempotency key from FastMCP Context _meta or HTTP headers."""
+    return _extract_string_from_mcp_context(
+        ctx,
+        meta_keys=("idempotency_key", "x-idempotency-key", "X-Idempotency-Key"),
+        header_keys=("idempotency-key", "Idempotency-Key", "x-idempotency-key", "X-Idempotency-Key"),
+    )
 
 
 def make_auth_context(
@@ -1090,6 +1120,7 @@ def make_auth_context(
     *,
     context: Optional[dict[str, Any]] = None,
     internal_service_key: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
     meta: Optional[dict[str, Any]] = None,
 ) -> Any:
     """Create a mock Context-like object for testing Bearer JWT or v4.1 meta context propagation."""
@@ -1103,6 +1134,8 @@ def make_auth_context(
         auth_meta["context"] = dict(context)
     if internal_service_key is not None and "internal_service_key" not in auth_meta:
         auth_meta["internal_service_key"] = internal_service_key
+    if idempotency_key is not None and "idempotency_key" not in auth_meta:
+        auth_meta["idempotency_key"] = idempotency_key
 
     return SimpleNamespace(
         request_context=SimpleNamespace(

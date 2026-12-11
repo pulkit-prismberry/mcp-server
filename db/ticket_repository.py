@@ -1,4 +1,4 @@
-"""Direct PostgreSQL repository implementing the 6 canonical MCP tools against support_ai_db."""
+"""Direct PostgreSQL repository implementing the canonical MCP tools against support_ai_db."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -25,6 +25,22 @@ _TICKET_COLUMNS = (
     "first_response_at, resolved_at, created_at, updated_at"
 )
 
+_TICKET_MESSAGES_AGG_SQL = (
+    "COALESCE(("
+    "SELECT json_agg(json_build_object("
+    "'id', m.id, "
+    "'org_id', m.org_id, "
+    "'ticket_id', m.ticket_id, "
+    "'sender_type', m.sender_type, "
+    "'sender_id', m.sender_id, "
+    "'body', m.body, "
+    "'created_at', m.created_at"
+    ") ORDER BY m.created_at ASC) "
+    "FROM ticket_messages m "
+    "WHERE m.ticket_id = tickets.id AND m.org_id = tickets.org_id"
+    "), '[]'::json) AS messages"
+)
+
 
 def _serialize_value(val: Any) -> Any:
     if isinstance(val, uuid.UUID):
@@ -33,6 +49,10 @@ def _serialize_value(val: Any) -> Any:
         return val.isoformat()
     if isinstance(val, Decimal):
         return f"{val.quantize(Decimal('0.01'))}"
+    if isinstance(val, list):
+        return [_serialize_row(item) if isinstance(item, dict) else _serialize_value(item) for item in val]
+    if isinstance(val, dict):
+        return _serialize_row(val)
     return val
 
 
@@ -72,8 +92,72 @@ def _extract_audit_idempotency_replay(
     }
 
 
+async def _acquire_idempotency_replay(
+    cur: Any,
+    *,
+    org_id: str,
+    action: str,
+    idempotency_key: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """Serialize concurrent retries per idempotency_key and return cached response if already committed."""
+    if not idempotency_key:
+        return None
+
+    await cur.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"{org_id}:{action}:{idempotency_key}",),
+    )
+    await cur.execute(
+        """
+        SELECT details
+        FROM audit_logs
+        WHERE org_id = %s
+          AND action = %s
+          AND details->>'idempotency_key' = %s
+        LIMIT 1
+        """,
+        (org_id, action, idempotency_key),
+    )
+    existing = await cur.fetchone()
+    if not existing:
+        return None
+    details = existing.get("details") or {}
+    if isinstance(details, str):
+        details = json.loads(details)
+    response_payload = details.get("response")
+    return dict(response_payload) if isinstance(response_payload, dict) else None
+
+
+async def _record_idempotency_result(
+    cur: Any,
+    *,
+    org_id: str,
+    actor_id: Optional[str],
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    idempotency_key: Optional[str],
+    result_data: dict[str, Any],
+) -> None:
+    """Persist durable idempotency result into audit_logs inside the active DB transaction."""
+    if not idempotency_key:
+        return
+
+    audit_id = str(uuid.uuid4())
+    payload = {"idempotency_key": idempotency_key, "response": result_data}
+    await cur.execute(
+        f"""
+        INSERT INTO audit_logs (
+            id, org_id, actor_id, action, resource_type, resource_id, details, created_at
+        )
+        VALUES (%s, %s, %s, '{action}', '{resource_type}', %s, %s::jsonb, NOW())
+        """,
+        (audit_id, org_id, actor_id, resource_id, json.dumps(payload)),
+    )
+
+
 class TicketRepository:
-    """Async PostgreSQL repository executing all ticket, note, and refund SQL queries directly."""
+    """Async PostgreSQL repository executing all ticket, message, note, and refund SQL queries directly."""
 
     @classmethod
     async def get_ticket(
@@ -92,14 +176,14 @@ class TicketRepository:
             async with DatabaseManager.session(org_id=org_id) as cur:
                 if is_staff_read:
                     await cur.execute(
-                        f"SELECT {_TICKET_COLUMNS} FROM tickets WHERE id = %s AND org_id = %s",
+                        f"SELECT {_TICKET_COLUMNS}, {_TICKET_MESSAGES_AGG_SQL} FROM tickets WHERE id = %s AND org_id = %s",
                         (parsed_tid, org_id),
                     )
                 else:
                     if not customer_id:
                         return error_response("NOT_FOUND", "Ticket not found")
                     await cur.execute(
-                        f"SELECT {_TICKET_COLUMNS} FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s",
+                        f"SELECT {_TICKET_COLUMNS}, {_TICKET_MESSAGES_AGG_SQL} FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s",
                         (parsed_tid, org_id, customer_id),
                     )
                 row = await cur.fetchone()
@@ -108,7 +192,9 @@ class TicketRepository:
 
         if not row:
             return error_response("NOT_FOUND", "Ticket not found")
-        return success_response(_serialize_row(row))
+        serialized = _serialize_row(row)
+        serialized["messages"] = list(serialized.get("messages") or [])
+        return success_response(serialized)
 
     @classmethod
     async def search_tickets(
@@ -182,9 +268,20 @@ class TicketRepository:
         priority: str,
         channel: str,
         product_name: Optional[str],
+        actor_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
+                replay = await _acquire_idempotency_replay(
+                    cur,
+                    org_id=org_id,
+                    action="mcp.ticket.create",
+                    idempotency_key=idempotency_key,
+                )
+                if replay is not None:
+                    return success_response(replay)
+
                 if can_write_org:
                     if not target_customer_id or not str(target_customer_id).strip():
                         return error_response(
@@ -230,10 +327,21 @@ class TicketRepository:
                     ),
                 )
                 created = await cur.fetchone()
+                serialized = _serialize_row(created)
+                await _record_idempotency_result(
+                    cur,
+                    org_id=org_id,
+                    actor_id=actor_id,
+                    action="mcp.ticket.create",
+                    resource_type="tickets",
+                    resource_id=serialized["id"],
+                    idempotency_key=idempotency_key,
+                    result_data=serialized,
+                )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
 
-        return success_response(_serialize_row(created))
+        return success_response(serialized)
 
     @classmethod
     async def update_ticket_status(
@@ -245,6 +353,8 @@ class TicketRepository:
         org_id: str,
         can_update_status: bool,
         caller_customer_id: Optional[str],
+        actor_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
         if tid_err:
@@ -252,6 +362,15 @@ class TicketRepository:
 
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
+                replay = await _acquire_idempotency_replay(
+                    cur,
+                    org_id=org_id,
+                    action="mcp.ticket.status_update",
+                    idempotency_key=idempotency_key,
+                )
+                if replay is not None:
+                    return success_response(replay)
+
                 await cur.execute(
                     f"SELECT {_TICKET_COLUMNS} FROM tickets WHERE id = %s AND org_id = %s FOR UPDATE",
                     (parsed_tid, org_id),
@@ -294,10 +413,62 @@ class TicketRepository:
                     (target_status, resolution, target_status, parsed_tid, org_id),
                 )
                 updated = await cur.fetchone()
+                serialized = _serialize_row(updated)
+                await _record_idempotency_result(
+                    cur,
+                    org_id=org_id,
+                    actor_id=actor_id,
+                    action="mcp.ticket.status_update",
+                    resource_type="tickets",
+                    resource_id=parsed_tid,
+                    idempotency_key=idempotency_key,
+                    result_data=serialized,
+                )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
 
-        return success_response(_serialize_row(updated))
+        return success_response(serialized)
+
+    @classmethod
+    async def get_internal_notes(
+        cls,
+        ticket_id: Any,
+        *,
+        org_id: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
+        if tid_err:
+            return tid_err
+
+        bounded_limit = max(1, min(int(limit or 50), 100))
+        bounded_offset = max(0, int(offset or 0))
+
+        try:
+            async with DatabaseManager.session(org_id=org_id) as cur:
+                await cur.execute(
+                    "SELECT id FROM tickets WHERE id = %s AND org_id = %s",
+                    (parsed_tid, org_id),
+                )
+                if not await cur.fetchone():
+                    return error_response("NOT_FOUND", "Ticket not found")
+
+                await cur.execute(
+                    """
+                    SELECT id, ticket_id, org_id, author_id, note, created_at
+                    FROM ticket_notes
+                    WHERE ticket_id = %s AND org_id = %s
+                    ORDER BY created_at ASC
+                    LIMIT %s OFFSET %s
+                    """,
+                    (parsed_tid, org_id, bounded_limit, bounded_offset),
+                )
+                rows = await cur.fetchall()
+        except DatabaseUnavailableError as exc:
+            return error_response(exc.code, exc.message)
+
+        return success_response([_serialize_row(r) for r in rows])
 
     @classmethod
     async def add_internal_note(
@@ -307,6 +478,7 @@ class TicketRepository:
         note: str,
         org_id: str,
         author_id: str,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
         if tid_err:
@@ -314,6 +486,15 @@ class TicketRepository:
 
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
+                replay = await _acquire_idempotency_replay(
+                    cur,
+                    org_id=org_id,
+                    action="mcp.ticket_note.create",
+                    idempotency_key=idempotency_key,
+                )
+                if replay is not None:
+                    return success_response(replay)
+
                 await cur.execute(
                     "SELECT id FROM tickets WHERE id = %s AND org_id = %s",
                     (parsed_tid, org_id),
@@ -331,10 +512,104 @@ class TicketRepository:
                     (note_id, org_id, parsed_tid, author_id, note),
                 )
                 created = await cur.fetchone()
+                serialized = _serialize_row(created)
+                await _record_idempotency_result(
+                    cur,
+                    org_id=org_id,
+                    actor_id=author_id,
+                    action="mcp.ticket_note.create",
+                    resource_type="ticket_notes",
+                    resource_id=serialized["id"],
+                    idempotency_key=idempotency_key,
+                    result_data=serialized,
+                )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
 
-        return success_response(_serialize_row(created))
+        return success_response(serialized)
+
+    @classmethod
+    async def add_ticket_message(
+        cls,
+        ticket_id: Any,
+        *,
+        body: str,
+        sender_type: str,
+        sender_id: Optional[str],
+        actor_id: Optional[str],
+        org_id: str,
+        is_staff_access: bool,
+        caller_customer_id: Optional[str],
+        idempotency_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
+        if tid_err:
+            return tid_err
+
+        try:
+            async with DatabaseManager.session(org_id=org_id) as cur:
+                replay = await _acquire_idempotency_replay(
+                    cur,
+                    org_id=org_id,
+                    action="mcp.ticket_message.create",
+                    idempotency_key=idempotency_key,
+                )
+                if replay is not None:
+                    return success_response(replay)
+
+                if is_staff_access:
+                    await cur.execute(
+                        "SELECT id, first_response_at FROM tickets WHERE id = %s AND org_id = %s",
+                        (parsed_tid, org_id),
+                    )
+                else:
+                    if not caller_customer_id:
+                        return error_response("NOT_FOUND", "Ticket not found")
+                    await cur.execute(
+                        "SELECT id, first_response_at FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s",
+                        (parsed_tid, org_id, caller_customer_id),
+                    )
+                ticket = await cur.fetchone()
+                if not ticket:
+                    return error_response("NOT_FOUND", "Ticket not found")
+
+                msg_id = str(uuid.uuid4())
+                await cur.execute(
+                    """
+                    INSERT INTO ticket_messages (id, org_id, ticket_id, sender_type, sender_id, body, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                    RETURNING id, org_id, ticket_id, sender_type, sender_id, body, created_at
+                    """,
+                    (msg_id, org_id, parsed_tid, sender_type, sender_id, body),
+                )
+                created = await cur.fetchone()
+
+                if sender_type in {"support_agent", "ai_agent"} and not ticket.get("first_response_at"):
+                    await cur.execute(
+                        """
+                        UPDATE tickets
+                        SET first_response_at = COALESCE(first_response_at, NOW()),
+                            updated_at = NOW()
+                        WHERE id = %s AND org_id = %s
+                        """,
+                        (parsed_tid, org_id),
+                    )
+
+                serialized = _serialize_row(created)
+                await _record_idempotency_result(
+                    cur,
+                    org_id=org_id,
+                    actor_id=actor_id,
+                    action="mcp.ticket_message.create",
+                    resource_type="ticket_messages",
+                    resource_id=serialized["id"],
+                    idempotency_key=idempotency_key,
+                    result_data=serialized,
+                )
+        except DatabaseUnavailableError as exc:
+            return error_response(exc.code, exc.message)
+
+        return success_response(serialized)
 
     @classmethod
     async def issue_refund(

@@ -1,9 +1,13 @@
-"""Tools package initialization and tool registration router (Contract v2.3 Final)."""
+"""Tools package initialization and tool registration router (Contract v4.1)."""
 from typing import Any
 from tools.tickets import (
     add_internal_note,
+    add_ticket_message,
     check_health,
+    check_liveness,
+    check_readiness,
     create_ticket,
+    get_internal_notes,
     get_ticket_details,
     issue_refund,
     register_ticket_tools,
@@ -13,7 +17,7 @@ from tools.tickets import (
 
 
 def register_tools(mcp: Any) -> None:
-    """Register all Contract v2.3 Final tools with the FastMCP server instance."""
+    """Register all canonical tools and health probes with the FastMCP server instance."""
     register_ticket_tools(mcp)
 
 
@@ -23,9 +27,13 @@ __all__ = [
     "search_tickets",
     "create_ticket",
     "update_ticket_status",
+    "get_internal_notes",
     "add_internal_note",
+    "add_ticket_message",
     "issue_refund",
     "check_health",
+    "check_liveness",
+    "check_readiness",
     "register_ticket_tools",
 ]
 

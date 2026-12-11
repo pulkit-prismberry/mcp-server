@@ -9,7 +9,9 @@ from services.ticket_service import TicketService
 from tests.mock_db import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, DAVE_TICKET_ID, build_mock_db
 from tools.tickets import (
     add_internal_note,
+    add_ticket_message,
     create_ticket,
+    get_internal_notes,
     get_ticket_details,
     issue_refund,
     search_tickets,
@@ -89,7 +91,9 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
                 ("search_tickets", await search_tickets(query="billing", ctx=ctx)),
                 ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before DB", ctx=ctx)),
                 ("update_ticket_status", await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=ctx)),
+                ("get_internal_notes", await get_internal_notes(CHARLIE_TICKET_ID, ctx=ctx)),
                 ("add_internal_note", await add_internal_note(CHARLIE_TICKET_ID, "note", ctx=ctx)),
+                ("add_ticket_message", await add_ticket_message(CHARLIE_TICKET_ID, "hello", ctx=ctx)),
                 ("issue_refund", await issue_refund(CHARLIE_INVOICE_ID, "10.00", "reason", "idemp-1234", ctx=ctx)),
             ]
         for tool_name, res in calls:
@@ -108,7 +112,9 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
             "search_tickets",
             "create_ticket",
             "update_ticket_status",
+            "get_internal_notes",
             "add_internal_note",
+            "add_ticket_message",
             "issue_refund",
             "check_health",
             "check_liveness",
