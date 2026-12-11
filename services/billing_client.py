@@ -1,9 +1,14 @@
-"""HTTP delegation client for CONTRACTS v4.1 backend-only refund execution."""
+"""Internal HMAC-signed billing client delegating refunds exclusively to Backend (Contract v4.1)."""
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+import hashlib
+import hmac
+import json
 import logging
+import time
 from typing import Any, Optional
+from urllib.parse import urlsplit
 import uuid
 
 import httpx
@@ -15,155 +20,218 @@ logger = logging.getLogger(__name__)
 
 HITL_APPROVAL_THRESHOLD = Decimal("100.00")
 
-_STATUS_CODE_MAP: dict[int, str] = {
-    400: "BAD_REQUEST",
-    401: "UNAUTHORIZED",
-    403: "FORBIDDEN",
-    404: "NOT_FOUND",
-    409: "CONFLICT",
-    422: "VALIDATION_ERROR",
-    503: "SERVICE_UNAVAILABLE",
-}
+
+def compute_body_sha256(body: bytes) -> str:
+    """Return lowercase hex SHA-256 digest matching Backend build_internal_signature."""
+    return hashlib.sha256(body).hexdigest()
 
 
-def _extract_backend_error(resp: httpx.Response, *, is_internal_route: bool) -> dict[str, Any]:
-    """Translate HTTP error responses from support_ai-backend into the canonical MCP error envelope."""
-    default_code = _STATUS_CODE_MAP.get(resp.status_code, "INTERNAL_ERROR")
-    default_msg = f"Backend refund request failed with HTTP {resp.status_code}."
-    details: Any = None
+def build_internal_signature(
+    *,
+    service_id: str,
+    timestamp: int,
+    method: str,
+    path: str,
+    body: bytes,
+    secret: str,
+) -> str:
+    """Compute Backend v4.1 HMAC-SHA256 internal service signature."""
+    canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{compute_body_sha256(body)}"
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
+
+def sign_internal_request_headers(
+    *,
+    method: str,
+    url_path: str,
+    raw_body: bytes,
+    service_id: Optional[str] = None,
+    service_key: Optional[str] = None,
+    timestamp: Optional[int] = None,
+) -> dict[str, str]:
+    """Build signed service-to-service headers matching Backend internal auth."""
+    resolved_service_id = (service_id or getattr(settings, "INTERNAL_SERVICE_ID", "mcp-service") or "mcp-service").strip()
+    resolved_secret = (service_key if service_key is not None else getattr(settings, "INTERNAL_SERVICE_KEY", "")).strip()
+    if not resolved_secret:
+        raise ValueError("INTERNAL_SERVICE_KEY is required to sign internal billing backend requests.")
+
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    signature = build_internal_signature(
+        service_id=resolved_service_id,
+        timestamp=ts,
+        method=method,
+        path=url_path,
+        body=raw_body,
+        secret=resolved_secret,
+    )
+    return {
+        "Content-Type": "application/json",
+        "X-Service-Id": resolved_service_id,
+        "X-Timestamp": str(ts),
+        "X-Service-Signature": signature,
+    }
+
+
+def _parse_backend_error_response(resp: httpx.Response) -> dict[str, Any]:
+    """Translate Backend HTTP errors into canonical Contract v4.1 MCP error envelopes."""
     try:
-        payload = resp.json()
+        body = resp.json()
     except ValueError:
-        payload = None
+        body = {"detail": resp.text or f"HTTP {resp.status_code}"}
 
-    if isinstance(payload, dict):
-        err_obj = payload.get("error")
-        if isinstance(err_obj, dict):
-            code = str(err_obj.get("code") or default_code)
-            msg = str(err_obj.get("message") or default_msg)
-            details = err_obj.get("details")
-            if is_internal_route and resp.status_code == 404 and msg.strip().lower() == "not found":
-                code = "SERVICE_UNAVAILABLE"
-                msg = (
-                    "Backend internal refund endpoint (/api/v1/internal/invoices/{invoice_id}/refund) "
-                    "is not available on the configured backend."
-                )
-            return error_response(code, msg, details=details)
+    detail = body.get("detail") if isinstance(body, dict) else body
+    err_code: Optional[str] = None
+    msg = f"Billing backend returned HTTP {resp.status_code}"
+    details_payload: Optional[Any] = None
 
-        detail = payload.get("detail")
-        if isinstance(detail, dict):
+    if isinstance(detail, dict):
+        raw_code = detail.get("code")
+        err_code = str(raw_code).strip() if raw_code else None
+        msg = str(detail.get("message") or detail.get("detail") or msg)
+        details_payload = {k: v for k, v in detail.items() if k not in {"code", "message"}} or None
+    elif isinstance(body, dict) and isinstance(body.get("error"), dict):
+        err_obj = body["error"]
+        raw_code = err_obj.get("code")
+        err_code = str(raw_code).strip() if raw_code else None
+        msg = str(err_obj.get("message") or msg)
+        details_payload = err_obj.get("details")
+    elif detail is not None:
+        msg = str(detail)
+
+    if resp.status_code == 404:
+        # Generic FastAPI 404 ("Not Found") means the internal route itself is missing.
+        if msg.strip().lower() == "not found":
             return error_response(
-                str(detail.get("code") or default_code),
-                str(detail.get("message") or default_msg),
-                details=detail.get("details"),
+                "SERVICE_UNAVAILABLE",
+                "Billing backend internal refund endpoint is unavailable (404 Not Found).",
             )
-        if detail is not None:
-            return error_response(default_code, str(detail))
-
-    return error_response(default_code, default_msg)
+        return error_response(err_code or "NOT_FOUND", msg, details=details_payload)
+    if resp.status_code == 401:
+        return error_response(err_code or "UNAUTHORIZED", msg, details=details_payload)
+    if resp.status_code == 403:
+        return error_response(err_code or "FORBIDDEN", msg, details=details_payload)
+    if resp.status_code == 409:
+        return error_response(err_code or "CONFLICT", msg, details=details_payload)
+    if resp.status_code in (400, 422):
+        return error_response(err_code or "VALIDATION_ERROR", msg, details=details_payload)
+    return error_response("SERVICE_UNAVAILABLE", msg, details=details_payload)
 
 
 async def execute_refund_on_backend(
     *,
     invoice_id: str,
-    amount: Decimal,
+    amount: Any,
     reason: str,
     idempotency_key: str,
     approval_token: Optional[str],
-    org_id: str,
     actor_id: str,
-    bearer_token: Optional[str],
-    backend_url: Optional[str] = None,
-    internal_service_key: Optional[str] = None,
-    timeout: Optional[float] = None,
+    org_id: str,
+    http_transport: Optional[httpx.AsyncBaseTransport] = None,
 ) -> dict[str, Any]:
-    """Execute issue_refund via support_ai-backend with live backend authorization."""
+    """Delegate refund authorization and financial ledger mutation exclusively to Backend."""
     try:
         parsed_inv = str(uuid.UUID(str(invoice_id).strip()))
-    except ValueError:
+    except (ValueError, AttributeError):
         return error_response("VALIDATION_ERROR", "Invalid UUID format for 'invoice_id'.")
 
-    req_amount = amount.quantize(Decimal("0.01"))
-    if req_amount > HITL_APPROVAL_THRESHOLD and not approval_token:
+    try:
+        parsed_actor = str(uuid.UUID(str(actor_id).strip()))
+        parsed_org = str(uuid.UUID(str(org_id).strip()))
+    except (ValueError, AttributeError):
+        return error_response("UNAUTHORIZED", "Authenticated caller context has invalid actor_id or org_id.")
+
+    try:
+        req_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return error_response("VALIDATION_ERROR", "Invalid monetary amount format.")
+    if req_amount <= Decimal("0.00"):
+        return error_response("VALIDATION_ERROR", "Refund amount must be greater than zero.")
+
+    clean_reason = reason.strip() if isinstance(reason, str) else ""
+    if len(clean_reason) < 3:
+        return error_response("VALIDATION_ERROR", "Refund reason must be at least 3 characters.")
+
+    clean_idemp = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+    if len(clean_idemp) < 8:
+        return error_response("VALIDATION_ERROR", "idempotency_key must be at least 8 characters.")
+
+    clean_approval = approval_token.strip() if isinstance(approval_token, str) and approval_token.strip() else None
+
+    if req_amount > HITL_APPROVAL_THRESHOLD and not clean_approval:
         return error_response(
             "REQUIRES_APPROVAL",
-            (
-                f"Refund amount ${req_amount} exceeds threshold $100.00 and requires "
-                "Org_Admin approval on Backend UI (/api/v1/invoices/{invoice_id}/approve-refund)."
-            ),
+            f"Refund of ${req_amount:.2f} exceeds the ${HITL_APPROVAL_THRESHOLD:.2f} HITL threshold. "
+            "An approval_token generated by a distinct Org_Admin/Billing_Admin is required.",
+            details={
+                "invoice_id": parsed_inv,
+                "amount": f"{req_amount:.2f}",
+                "threshold": f"{HITL_APPROVAL_THRESHOLD:.2f}",
+                "requires_approval": True,
+            },
         )
 
-    raw_url = backend_url if backend_url is not None else getattr(settings, "BACKEND_URL", "")
-    base_url = raw_url.strip().rstrip("/") if isinstance(raw_url, str) else ""
+    base_url = (getattr(settings, "BACKEND_URL", "") or "").strip().rstrip("/")
     if not base_url:
         return error_response(
             "SERVICE_UNAVAILABLE",
-            "BACKEND_URL is not configured for backend refund execution.",
+            "Billing backend URL (BACKEND_URL) is not configured. Refunds require Backend financial authority.",
         )
 
-    raw_key = (
-        internal_service_key
-        if internal_service_key is not None
-        else getattr(settings, "INTERNAL_SERVICE_KEY", "")
-    )
-    service_key = raw_key.strip() if isinstance(raw_key, str) else ""
-
-    raw_timeout = timeout if timeout is not None else getattr(settings, "BACKEND_TIMEOUT", 15.0)
-    req_timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 15.0
-
-    is_internal_route = False
-    if bearer_token and bearer_token.strip():
-        url = f"{base_url}/api/v1/invoices/{parsed_inv}/refund"
-        headers = {"Authorization": f"Bearer {bearer_token.strip()}"}
-        body: dict[str, Any] = {
-            "amount": str(req_amount),
-            "reason": reason,
-            "idempotency_key": idempotency_key,
-            "approval_token": approval_token,
-        }
-    elif service_key:
-        if req_amount > HITL_APPROVAL_THRESHOLD:
-            return error_response(
-                "REQUIRES_APPROVAL",
-                (
-                    f"Refund amount ${req_amount} exceeds $100.00 HITL limit; "
-                    "execute directly via Backend Admin UI (/api/v1/invoices/{invoice_id}/refund)."
-                ),
-            )
-        is_internal_route = True
-        url = f"{base_url}/api/v1/internal/invoices/{parsed_inv}/refund"
-        headers = {
-            "X-Internal-Service-Key": service_key,
-            "X-Actor-Id": str(actor_id),
-            "X-Org-Id": str(org_id),
-        }
-        body = {
-            "amount": str(req_amount),
-            "reason": reason,
-            "idempotency_key": idempotency_key,
-            "approval_token": approval_token,
-            "actor_id": str(actor_id),
-            "org_id": str(org_id),
-        }
-    else:
+    service_key = (getattr(settings, "INTERNAL_SERVICE_KEY", "") or "").strip()
+    if not service_key:
         return error_response(
-            "UNAUTHORIZED",
-            "Backend refund execution requires either a Bearer session token or configured INTERNAL_SERVICE_KEY.",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_SERVICE_KEY is not configured; cannot authenticate internal refund request to Backend.",
         )
 
+    url = f"{base_url}/api/v1/internal/invoices/{parsed_inv}/refund"
+    url_path = urlsplit(url).path
+    payload_dict: dict[str, Any] = {
+        "actor_id": parsed_actor,
+        "org_id": parsed_org,
+        "amount": f"{req_amount:.2f}",
+        "reason": clean_reason,
+        "idempotency_key": clean_idemp,
+        "approval_token": clean_approval,
+    }
+    raw_body = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+    headers = sign_internal_request_headers(
+        method="POST",
+        url_path=url_path,
+        raw_body=raw_body,
+        service_key=service_key,
+    )
+
+    timeout = float(getattr(settings, "BACKEND_TIMEOUT", 15.0) or 15.0)
+    client_kwargs: dict[str, Any] = {"timeout": timeout}
+    if http_transport is not None:
+        client_kwargs["transport"] = http_transport
     try:
-        async with httpx.AsyncClient(timeout=req_timeout) as client:
-            resp = await client.post(url, json=body, headers=headers)
-    except (httpx.TimeoutException, httpx.RequestError) as exc:
-        logger.warning("Backend refund request transport failure (%s)", type(exc).__name__)
-        return error_response("SERVICE_UNAVAILABLE", f"Backend billing service unreachable: {exc}")
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.post(url, content=raw_body, headers=headers)
+    except httpx.TimeoutException:
+        return error_response(
+            "SERVICE_UNAVAILABLE",
+            "Billing backend service timed out while processing refund.",
+        )
+    except httpx.RequestError as exc:
+        logger.warning("Billing backend request failed: %s", type(exc).__name__)
+        return error_response(
+            "SERVICE_UNAVAILABLE",
+            f"Billing backend service is unreachable ({type(exc).__name__}).",
+        )
 
-    if 200 <= resp.status_code < 300:
+    if resp.status_code in (200, 201):
         try:
-            data = resp.json()
+            body = resp.json()
         except ValueError:
-            return error_response("INTERNAL_ERROR", "Backend returned non-JSON response on refund execution.")
-        return success_response(data)
+            return error_response("INTERNAL_ERROR", "Invalid JSON returned from billing backend.")
+        if isinstance(body, dict) and isinstance(body.get("success"), bool):
+            return body
+        return success_response(body)
 
-    return _extract_backend_error(resp, is_internal_route=is_internal_route)
+    return _parse_backend_error_response(resp)

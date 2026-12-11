@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.1.1] - 2026-12-11 (Security Audit Remediation & Contract Sync)
+
+### Security & Architecture
+- **Fail-Closed Service Authentication (`utils/auth.py`, `utils/rbac.py`, `server.py`):** Removed fail-open empty `INTERNAL_SERVICE_KEY` bypass; missing or unconfigured expected keys now always reject `401 UNAUTHORIZED`, wrong keys reject `403 FORBIDDEN`. Added HTTP ASGI middleware (`_ServiceAuthHTTPMiddleware`) and strict `_meta` anti-bypass so `_meta.internal_service_key` can never override or bypass HTTP `X-Internal-Service-Key` headers. Added `require_internal_service_key()` production startup guard when `ENVIRONMENT=production`.
+- **Legacy JWT Authority Removed (`utils/auth.py`, `config.py`, `pyproject.toml`, `requirements.txt`):** Removed `PyJWT`, `JWT_SECRET_KEY`, `VERIFY_TOKEN_MODE`, user JWT decoding/generation, DB JWT lookups, and local refund approval HMAC/JWT verification; Backend is the sole JWT & approval authority.
+- **Streamable HTTP Production Default (`server.py`, `config.py`, `Dockerfile`, `docker-compose.yml`):** Switched default transport to `streamable-http` (`/mcp`), preserving `--transport stdio` for local CLI dev. Fixed `FastMCP(...)` initialization ordering (`create_mcp_server`) so `host`, `port`, and `TransportSecuritySettings` (DNS-rebinding `allowed_hosts`/`allowed_origins`) apply at construction time.
+- **Backend-Only Financial Authority (`services/billing_client.py`, `services/ticket_service.py`, `db/ticket_repository.py`):** Removed `REFUND_EXECUTION_MODE` and `TicketRepository.issue_refund` SQL fallback completely. `issue_refund` now exclusively signs `POST {BACKEND_URL}/api/v1/internal/invoices/{invoice_id}/refund` using Backend HMAC-SHA256 headers (`X-Service-Id`, `X-Timestamp`, `X-Service-Signature`), returning `SERVICE_UNAVAILABLE` if Backend is unconfigured/unreachable.
+- **PEP 621 Packaging (`pyproject.toml`, `uv.lock`):** Declared `psycopg>=3.2.0`, `psycopg-pool>=3.2.0`, `psycopg-binary` (`<3.15`), `mcp`, `pydantic`, `python-dotenv`, and `httpx`, and generated locked `uv.lock`.
+- **Tool Contract Compatibility (`tools/tickets.py`, `services/ticket_service.py`):** Standardized `update_ticket_status` from `reason` to `resolution`, documented `search_tickets` list output & `create_ticket` staff `customer_id` escalation contract, and fixed `issue_refund` to consume out-of-band `_REQUEST_IDEMPOTENCY_KEY` (`Idempotency-Key` header / `_meta.idempotency_key`) cleanly.
+
+---
+
 ## [4.1.0] - 2026-12-11 (Team Contract v4.1 Alignment)
 
 ### Added

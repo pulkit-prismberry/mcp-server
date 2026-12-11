@@ -1,13 +1,13 @@
-"""Canonical MCP Tools querying PostgreSQL directly (Contract v4.1)."""
+"""Canonical MCP Tools querying PostgreSQL directly and delegating refunds to Backend (Contract v4.1)."""
 from typing import Annotated, Any, Optional, Union
 from mcp.server.fastmcp import Context
 from pydantic import Field
- 
+
 from services.ticket_service import TicketService
 from utils.rbac import require_permissions
 from utils.responses import error_response
- 
- 
+
+
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def get_ticket_details(
     ticket_id: Annotated[Union[str, int], Field(description="Ticket unique identifier (UUID).")],
@@ -21,12 +21,12 @@ async def get_ticket_details(
                 return error_response("VALIDATION_ERROR", "Ticket ID must be greater than zero.")
         except (ValueError, TypeError):
             pass
- 
+
         return await TicketService.get_ticket(ticket_id)
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve ticket: {exc}")
- 
- 
+
+
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def search_tickets(
     query: Annotated[Optional[str], Field(default=None, description="Search term matched against title and description.")] = None,
@@ -37,7 +37,7 @@ async def search_tickets(
     offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Search tickets within caller scope directly from PostgreSQL."""
+    """Search tickets within caller scope directly from PostgreSQL (returns list[dict] in data)."""
     try:
         return await TicketService.search_tickets(
             query=query,
@@ -49,8 +49,8 @@ async def search_tickets(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
- 
- 
+
+
 @require_permissions("ticket.write:org", "ticket.write:own")
 async def create_ticket(
     title: Annotated[Optional[str], Field(default=None, description="Ticket title / headline.")] = None,
@@ -58,7 +58,7 @@ async def create_ticket(
     description: Annotated[str, Field(min_length=5, description="Detailed explanation of the issue.")] = "",
     category: Annotated[str, Field(default="general", description="Issue category: 'billing', 'technical', 'account', 'general', 'product', 'security'.")] = "general",
     priority: Annotated[Optional[str], Field(default="medium", description="Urgency: 'low', 'medium', 'high', 'urgent'.")] = "medium",
-    customer_id: Annotated[Optional[str], Field(default=None, description="Target customer UUID (staff only).")] = None,
+    customer_id: Annotated[Optional[str], Field(default=None, description="Target customer UUID (required for staff with ticket.write:org; self-bound for End_Customer).")] = None,
     channel: Annotated[Optional[str], Field(default="web", description="Intake channel: 'web', 'chat', 'email', 'phone'.")] = "web",
     product_name: Annotated[Optional[str], Field(default=None, description="Optional product name context.")] = None,
     invoice_id: Annotated[Optional[str], Field(default=None, description="Deprecated compatibility field.")] = None,
@@ -83,13 +83,13 @@ async def create_ticket(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to create ticket: {exc}")
- 
- 
+
+
 @require_permissions("ticket.status:update", "ticket.read:own", "ticket.write:own")
 async def update_ticket_status(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     status: Annotated[str, Field(description="New status ('open', 'in_progress', 'resolved', 'closed').")],
-    reason: Annotated[Optional[str], Field(default=None, description="Optional resolution/transition explanation.")] = None,
+    resolution: Annotated[Optional[str], Field(default=None, description="Optional resolution summary or status transition explanation.")] = None,
     idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
@@ -98,7 +98,7 @@ async def update_ticket_status(
         return await TicketService.update_ticket_status(
             ticket_id=ticket_id,
             status=status,
-            reason=reason,
+            resolution=resolution,
             idempotency_key=idempotency_key,
         )
     except Exception as exc:
@@ -165,8 +165,8 @@ async def add_ticket_message(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to add ticket message: {exc}")
- 
- 
+
+
 @require_permissions(
     "refund.issue",
     message="Only users with 'refund.issue' permission can execute refunds.",
@@ -175,11 +175,11 @@ async def issue_refund(
     invoice_id: Annotated[str, Field(description="Invoice UUID to refund.")],
     amount: Annotated[Union[str, float], Field(description="Amount to refund (e.g. '250.00').")],
     reason: Annotated[str, Field(min_length=3, description="Business justification for refund.")],
-    idempotency_key: Annotated[str, Field(min_length=8, description="Globally unique idempotency key.")],
+    idempotency_key: Annotated[Optional[str], Field(default=None, description="Globally unique idempotency key (min 8 chars; may also come from Idempotency-Key header or _meta).")] = None,
     approval_token: Annotated[Optional[str], Field(default=None, description="Admin approval token (required if amount > 100.00).")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Execute invoice refund via Backend billing service (v4.1) or live-verified DB fallback."""
+    """Execute invoice refund exclusively via the authenticated Backend billing authority."""
     try:
         return await TicketService.issue_refund(
             invoice_id=invoice_id,
@@ -190,23 +190,23 @@ async def issue_refund(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to execute refund: {exc}")
- 
- 
+
+
 async def check_health() -> dict[str, Any]:
     """Service Health Probe reporting direct PostgreSQL connectivity."""
     return await TicketService.check_health()
- 
- 
+
+
 def check_liveness() -> dict[str, Any]:
     """Liveness probe returning {'status': 'alive'}."""
     return TicketService.check_liveness()
- 
- 
+
+
 async def check_readiness() -> dict[str, Any]:
     """Readiness probe verifying direct PostgreSQL connectivity."""
     return await TicketService.check_readiness()
- 
- 
+
+
 def register_ticket_tools(mcp: Any) -> None:
     """Register all Contract v4.1 canonical tools and probes with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
@@ -220,4 +220,3 @@ def register_ticket_tools(mcp: Any) -> None:
     mcp.tool()(check_health)
     mcp.tool()(check_liveness)
     mcp.tool()(check_readiness)
- 

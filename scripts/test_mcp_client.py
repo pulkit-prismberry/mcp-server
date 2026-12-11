@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Automated MCP Client test script (Direct PostgreSQL + Context JWT Auth).
-
-Connects to `server.py` over stdio transport using the official MCP Python SDK,
-verifies unauthenticated rejection (401), and injects Lean JWT session tokens via
-MCP request `meta` (without passing raw tokens or user_context in LLM tool arguments).
-"""
+"""Automated local STDIO MCP Client smoke script (Contract v4.1 fail-closed zero-JWT)."""
 import asyncio
 import json
 import os
-import sys
 from pathlib import Path
+import sys
 import uuid
 
 from mcp import ClientSession, StdioServerParameters
@@ -19,9 +14,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from data.mock_identities import ALICE_CONTEXT, CHARLIE_CONTEXT, DAVE_CONTEXT
-from utils.auth import generate_jwt
 
 CHARLIE_TICKET_ID = str(uuid.uuid5(uuid.NAMESPACE_DNS, "ticket-charlie-refund-issue"))
+DEFAULT_DEV_SERVICE_KEY = "dev-internal-service-key-change-in-production"
 
 
 def _assert_code(raw_text: str, expected_success: bool, expected_code: str | None = None) -> None:
@@ -32,19 +27,20 @@ def _assert_code(raw_text: str, expected_success: bool, expected_code: str | Non
         assert actual_code == expected_code, f"Expected {expected_code}, got {actual_code} in {payload}"
 
 
-async def run_mcp_tests():
+async def run_mcp_tests() -> None:
+    service_key = os.getenv("INTERNAL_SERVICE_KEY", "").strip() or DEFAULT_DEV_SERVICE_KEY
     server_params = StdioServerParameters(
         command=sys.executable,
-        args=[str(PROJECT_ROOT / "server.py")],
-        env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)},
+        args=[str(PROJECT_ROOT / "server.py"), "--transport", "stdio"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(PROJECT_ROOT),
+            "INTERNAL_SERVICE_KEY": service_key,
+        },
     )
 
-    charlie_jwt = generate_jwt(CHARLIE_CONTEXT, lean=True)
-    dave_jwt = generate_jwt(DAVE_CONTEXT, lean=True)
-    alice_jwt = generate_jwt(ALICE_CONTEXT, lean=True)
-
     print("==================================================")
-    print("      Connecting to MCP Server via stdio...       ")
+    print("    Connecting to MCP Server via stdio (--transport stdio)    ")
     print("==================================================\n")
 
     async with stdio_client(server_params) as (read_stream, write_stream):
@@ -59,76 +55,77 @@ async def run_mcp_tests():
                 print(f"  - {name}")
             print("\n--------------------------------------------------\n")
 
-            print("[Test 0] Calling 'get_ticket_details' WITHOUT token (Expecting 401 UNAUTHORIZED):")
+            print("[Test 0] Calling 'get_ticket_details' WITHOUT service key (Expecting 401 UNAUTHORIZED):")
             res0 = await session.call_tool(
                 "get_ticket_details",
                 arguments={"ticket_id": CHARLIE_TICKET_ID},
+                meta={"context": CHARLIE_CONTEXT},
             )
             txt0 = res0.content[0].text if res0.content else "{}"
             print(txt0)
             _assert_code(txt0, False, "UNAUTHORIZED")
             print("\n--------------------------------------------------\n")
 
-            print("[Test 1] Calling 'get_ticket_details' with Charlie Lean JWT in MCP meta:")
+            print("[Test 1] Calling 'get_ticket_details' with WRONG service key (Expecting 403 FORBIDDEN):")
             res1 = await session.call_tool(
                 "get_ticket_details",
                 arguments={"ticket_id": CHARLIE_TICKET_ID},
-                meta={"authorization": f"Bearer {charlie_jwt}"},
+                meta={"internal_service_key": "wrong-key", "context": ALICE_CONTEXT},
             )
             txt1 = res1.content[0].text if res1.content else "{}"
             print(txt1)
-            _assert_code(txt1, True)
+            _assert_code(txt1, False, "FORBIDDEN")
             print("\n--------------------------------------------------\n")
 
-            print("[Test 2] Calling 'get_ticket_details' with Dave Lean JWT in MCP meta (Org B -> Org A -> 404):")
+            print("[Test 2] Calling 'get_ticket_details' with Charlie propagated context:")
             res2 = await session.call_tool(
                 "get_ticket_details",
                 arguments={"ticket_id": CHARLIE_TICKET_ID},
-                meta={"authorization": f"Bearer {dave_jwt}"},
+                meta={"internal_service_key": service_key, "context": CHARLIE_CONTEXT},
             )
             txt2 = res2.content[0].text if res2.content else "{}"
             print(txt2)
-            _assert_code(txt2, False, "NOT_FOUND")
+            _assert_code(txt2, True)
             print("\n--------------------------------------------------\n")
 
-            print("[Test 3] Calling 'add_internal_note' with Charlie Lean JWT in MCP meta (Expecting 403):")
+            print("[Test 3] Calling 'get_ticket_details' with Dave propagated context (Org B -> Org A -> 404):")
             res3 = await session.call_tool(
-                "add_internal_note",
-                arguments={"ticket_id": CHARLIE_TICKET_ID, "note": "Customer trying to add note"},
-                meta={"authorization": f"Bearer {charlie_jwt}"},
+                "get_ticket_details",
+                arguments={"ticket_id": CHARLIE_TICKET_ID},
+                meta={"internal_service_key": service_key, "context": DAVE_CONTEXT},
             )
             txt3 = res3.content[0].text if res3.content else "{}"
             print(txt3)
-            _assert_code(txt3, False, "FORBIDDEN")
+            _assert_code(txt3, False, "NOT_FOUND")
             print("\n--------------------------------------------------\n")
 
-            print("[Test 4] Calling 'search_tickets' with Alice Lean JWT in MCP meta:")
+            print("[Test 4] Calling 'add_internal_note' with Charlie context (Expecting 403 FORBIDDEN):")
             res4 = await session.call_tool(
-                "search_tickets",
-                arguments={"category": "billing", "limit": 5},
-                meta={"authorization": f"Bearer {alice_jwt}"},
+                "add_internal_note",
+                arguments={"ticket_id": CHARLIE_TICKET_ID, "note": "Customer trying to add note"},
+                meta={"internal_service_key": service_key, "context": CHARLIE_CONTEXT},
             )
             txt4 = res4.content[0].text if res4.content else "{}"
             print(txt4)
-            _assert_code(txt4, True)
+            _assert_code(txt4, False, "FORBIDDEN")
             print("\n--------------------------------------------------\n")
 
-            print("[Test 5] Calling 'get_ticket_details' with v4.1 meta context (Zero JWT):")
+            print("[Test 5] Calling 'search_tickets' with Alice propagated context:")
             res5 = await session.call_tool(
-                "get_ticket_details",
-                arguments={"ticket_id": CHARLIE_TICKET_ID},
-                meta={"context": CHARLIE_CONTEXT},
+                "search_tickets",
+                arguments={"category": "billing", "limit": 5},
+                meta={"internal_service_key": service_key, "context": ALICE_CONTEXT},
             )
             txt5 = res5.content[0].text if res5.content else "{}"
             print(txt5)
             _assert_code(txt5, True)
             print("\n--------------------------------------------------\n")
 
-            print("[Test 6] Calling 'get_internal_notes' with Charlie (403) and Alice (200) via v4.1 meta context:")
+            print("[Test 6] Calling 'get_internal_notes' with Charlie (403) and Alice (200):")
             res6a = await session.call_tool(
                 "get_internal_notes",
                 arguments={"ticket_id": CHARLIE_TICKET_ID},
-                meta={"context": CHARLIE_CONTEXT},
+                meta={"internal_service_key": service_key, "context": CHARLIE_CONTEXT},
             )
             txt6a = res6a.content[0].text if res6a.content else "{}"
             print(txt6a)
@@ -137,7 +134,7 @@ async def run_mcp_tests():
             res6b = await session.call_tool(
                 "get_internal_notes",
                 arguments={"ticket_id": CHARLIE_TICKET_ID},
-                meta={"context": ALICE_CONTEXT},
+                meta={"internal_service_key": service_key, "context": ALICE_CONTEXT},
             )
             txt6b = res6b.content[0].text if res6b.content else "{}"
             print(txt6b)
@@ -147,7 +144,7 @@ async def run_mcp_tests():
             print("==================================================")
 
 
-def main():
+def main() -> None:
     asyncio.run(run_mcp_tests())
 
 

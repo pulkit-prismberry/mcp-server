@@ -1,6 +1,10 @@
-"""Unit tests for the 6 canonical MCP tools executing directly against PostgreSQL."""
+"""Unit tests for the 8 canonical MCP tools (direct PostgreSQL + Backend-only refunds)."""
+import hashlib
+import hmac
+import json
 import unittest
 from unittest.mock import MagicMock, patch
+
 import httpx
 
 from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT, DAVE_CONTEXT
@@ -16,17 +20,39 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from utils.auth import _REQUEST_IDEMPOTENCY_KEY, generate_jwt, make_auth_context
+from utils.auth import _REQUEST_IDEMPOTENCY_KEY, make_auth_context
+
+_TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
+
+
+def _auth_settings_mock() -> MagicMock:
+    return MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY)
+
+
+def _billing_settings_mock(
+    *,
+    backend_url: str = "http://backend.local",
+    service_key: str = _TEST_SERVICE_KEY,
+    service_id: str = "mcp-service",
+) -> MagicMock:
+    return MagicMock(
+        BACKEND_URL=backend_url,
+        INTERNAL_SERVICE_KEY=service_key,
+        INTERNAL_SERVICE_ID=service_id,
+        BACKEND_TIMEOUT=5.0,
+    )
 
 
 class TestGetTicketDetails(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.ctx = make_auth_context(self.bob_token)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings_mock())
+        self._auth_patch.start()
+        self.ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_get_existing_ticket(self):
@@ -56,10 +82,12 @@ class TestSearchTickets(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.ctx = make_auth_context(self.bob_token)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings_mock())
+        self._auth_patch.start()
+        self.ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_search_all_default(self):
@@ -90,10 +118,12 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.ctx = make_auth_context(self.bob_token)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings_mock())
+        self._auth_patch.start()
+        self.ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_create_ticket_success(self):
@@ -118,15 +148,23 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(missing_cust["success"])
         self.assertEqual(missing_cust["error"]["code"], "VALIDATION_ERROR")
 
-    async def test_update_status_success(self):
+    async def test_update_status_uses_resolution_contract_field(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "open"
-        result = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.ctx)
+        result = await update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "resolved",
+            resolution="Applied billing credit and verified subscription sync.",
+            ctx=self.ctx,
+        )
         self.assertTrue(result["success"])
-        self.assertEqual(result["data"]["status"], "in_progress")
+        self.assertEqual(result["data"]["status"], "resolved")
+        self.assertEqual(
+            result["data"]["resolution"],
+            "Applied billing credit and verified subscription sync.",
+        )
 
     async def test_update_status_invalid_status(self):
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
-            result = await update_ticket_status(CHARLIE_TICKET_ID, "flying_in_space", ctx=self.ctx)
+        result = await update_ticket_status(CHARLIE_TICKET_ID, "flying_in_space", ctx=self.ctx)
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
 
@@ -135,12 +173,15 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.alice_ctx = make_auth_context(context=ALICE_CONTEXT)
-        self.bob_ctx = make_auth_context(context=BOB_CONTEXT)
-        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT)
-        self.dave_ctx = make_auth_context(context=DAVE_CONTEXT)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings_mock())
+        self._auth_patch.start()
+        self.alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.dave_ctx = make_auth_context(context=DAVE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_get_internal_notes_rbac_and_chronological_order(self):
@@ -161,14 +202,12 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([n["note"] for n in notes_res["data"]], ["First staff note", "Second staff note"])
 
     async def test_add_ticket_message_rbac_and_ticket_details_messages(self):
-        # End_Customer posts own message -> defaults to customer & sets sender_id=user_id
         c_msg = await add_ticket_message(CHARLIE_TICKET_ID, "Customer follow-up", ctx=self.charlie_ctx)
         self.assertTrue(c_msg["success"], c_msg)
         self.assertEqual(c_msg["data"]["sender_type"], "customer")
         self.assertEqual(c_msg["data"]["sender_id"], CHARLIE_CONTEXT["user_id"])
         self.assertIsNone(self.state.tickets[CHARLIE_TICKET_ID]["first_response_at"])
 
-        # End_Customer cannot spoof support_agent/ai_agent/system sender_type
         spoof_sender = await add_ticket_message(
             CHARLIE_TICKET_ID,
             "Spoofed staff msg",
@@ -178,12 +217,10 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(spoof_sender["success"])
         self.assertEqual(spoof_sender["error"]["code"], "FORBIDDEN")
 
-        # End_Customer cannot post to another Org A customer's ticket
         other_ticket = await add_ticket_message(OTHER_ORG_A_TICKET_ID, "Snooping", ctx=self.charlie_ctx)
         self.assertFalse(other_ticket["success"])
         self.assertEqual(other_ticket["error"]["code"], "NOT_FOUND")
 
-        # Staff posting ai_agent -> sender_id=None and sets first_response_at
         ai_msg = await add_ticket_message(
             CHARLIE_TICKET_ID,
             "Automated AI triage reply",
@@ -195,7 +232,6 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ai_msg["data"]["sender_id"])
         self.assertIsNotNone(self.state.tickets[CHARLIE_TICKET_ID]["first_response_at"])
 
-        # Private note stays excluded from get_ticket_details public messages
         await add_internal_note(CHARLIE_TICKET_ID, "Private whisper", ctx=self.bob_ctx)
         details = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
         self.assertTrue(details["success"], details)
@@ -237,7 +273,11 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(n1["data"]["id"], n2["data"]["id"])
         self.assertEqual(len(self.state.notes), 1)
 
-        meta_ctx = make_auth_context(context=BOB_CONTEXT, idempotency_key="job-1:msg-meta")
+        meta_ctx = make_auth_context(
+            context=BOB_CONTEXT,
+            internal_service_key=_TEST_SERVICE_KEY,
+            idempotency_key="job-1:msg-meta",
+        )
         m1 = await add_ticket_message(
             CHARLIE_TICKET_ID,
             "Idempotent staff reply",
@@ -254,7 +294,6 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.state.ticket_messages), 1)
         self.assertIsNone(_REQUEST_IDEMPOTENCY_KEY.get())
 
-        # Replaying status transition does not fail with CONFLICT (in_progress -> in_progress)
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "open"
         s1 = await update_ticket_status(
             CHARLIE_TICKET_ID,
@@ -274,160 +313,171 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
 
 
 class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
+    """Verify Backend-only HMAC-signed refund delegation and idempotency key consumption."""
+
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings_mock())
+        self._auth_patch.start()
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
-    async def test_live_db_refund_rejects_stale_context_on_revoked_perm_or_disabled_user(self):
-        # Revoke refund.issue in DB while stale v4.1 queued context still claims refund.issue
-        self.state.roles["role-org-a-agent"]["permissions"] = [
-            p for p in self.state.roles["role-org-a-agent"]["permissions"] if p != "refund.issue"
-        ]
-        stale_bob_ctx = make_auth_context(
-            context={**BOB_CONTEXT, "permissions": ["ticket.read:org", "refund.issue"]}
-        )
-        res_revoked = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="25.00",
-            reason="Stale queued refund check",
-            idempotency_key="idemp-live-revoke-1",
-            ctx=stale_bob_ctx,
-        )
-        self.assertFalse(res_revoked["success"])
-        self.assertEqual(res_revoked["error"]["code"], "FORBIDDEN")
-        self.assertIn("live", res_revoked["error"]["message"].lower())
-
-        # Grant refund.issue in DB -> now succeeds; then disable Alice in DB -> UNAUTHORIZED
-        self.state.roles["role-org-a-agent"]["permissions"].append("refund.issue")
-        res_ok = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="25.00",
-            reason="Live DB perm granted",
-            idempotency_key="idemp-live-grant-1",
-            ctx=stale_bob_ctx,
-        )
-        self.assertTrue(res_ok["success"], res_ok)
-
-        self.state.users[ALICE_CONTEXT["user_id"]]["is_active"] = False
-        stale_alice_ctx = make_auth_context(context=ALICE_CONTEXT)
-        res_disabled = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="25.00",
-            reason="Disabled admin stale ctx",
-            idempotency_key="idemp-live-disabled-1",
-            ctx=stale_alice_ctx,
-        )
-        self.assertFalse(res_disabled["success"])
-        self.assertEqual(res_disabled["error"]["code"], "UNAUTHORIZED")
-
-    async def test_backend_mode_v41_internal_and_jwt_delegation(self):
+    async def test_backend_hmac_signing_approval_forwarding_and_zero_sql(self):
         seen_requests: list[tuple[str, dict[str, str], dict]] = []
+        idemp_cache: dict[str, dict] = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
-            import json
+            raw_body = request.content
+            headers = dict(request.headers)
+            body_json = json.loads(raw_body.decode("utf-8"))
+            seen_requests.append((str(request.url), headers, body_json))
 
-            seen_requests.append(
-                (str(request.url), dict(request.headers), json.loads(request.content.decode()))
-            )
-            if request.url.path.startswith("/api/v1/internal/"):
-                if request.headers.get("x-internal-service-key") != "svc-bill-secret":
-                    return httpx.Response(403, json={"error": {"code": "FORBIDDEN", "message": "Invalid service key"}})
-            return httpx.Response(
-                200,
-                json={
-                    "invoice_id": CHARLIE_INVOICE_ID,
-                    "amount": "50.00",
-                    "status": "partially_refunded",
-                    "refunded_amount": "50.00",
-                    "remaining_balance": "450.00",
-                    "idempotency_key": "idemp-backend-1",
-                    "audit_log_id": "99999999-9999-9999-9999-999999999999",
-                    "message": "Refund executed successfully",
-                },
-            )
+            service_id = headers["x-service-id"]
+            ts = headers["x-timestamp"]
+            body_hash = hashlib.sha256(raw_body).hexdigest()
+            canonical = f"{service_id}:{ts}:POST:{request.url.path}:{body_hash}"
+            expected_sig = hmac.new(
+                _TEST_SERVICE_KEY.encode("utf-8"),
+                canonical.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(headers["x-service-signature"], expected_sig):
+                return httpx.Response(401, json={"detail": "Invalid internal service signature"})
+
+            idemp = body_json["idempotency_key"]
+            if idemp in idemp_cache:
+                return httpx.Response(200, json={**idemp_cache[idemp], "idempotent_replay": True})
+
+            resp_data = {
+                "refund_id": "refund-backend-001",
+                "invoice_id": CHARLIE_INVOICE_ID,
+                "amount": body_json["amount"],
+                "status": "partially_refunded",
+                "refunded_amount": body_json["amount"],
+                "remaining_balance": "450.00",
+                "idempotency_key": idemp,
+                "approval_token_forwarded": bool(body_json.get("approval_token")),
+                "message": "Refund executed by Backend financial authority",
+            }
+            idemp_cache[idemp] = resp_data
+            return httpx.Response(200, json=resp_data)
 
         real_async_client = httpx.AsyncClient
         transport = httpx.MockTransport(handler)
-        mock_settings = MagicMock(
-            REFUND_EXECUTION_MODE="backend",
-            BACKEND_URL="http://backend.local",
-            INTERNAL_SERVICE_KEY="svc-bill-secret",
-            BACKEND_TIMEOUT=5.0,
-        )
+        mock_billing_settings = _billing_settings_mock()
+        alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
-        # 1. Zero-JWT <= $100 uses /api/v1/internal/invoices/{id}/refund
-        alice_v41_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key="svc-bill-secret")
-        with patch("services.ticket_service.settings", mock_settings), patch(
-            "services.billing_client.settings", mock_settings
-        ), patch("utils.auth.settings", MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY="svc-bill-secret")), patch(
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
             "services.billing_client.httpx.AsyncClient",
             side_effect=lambda **kw: real_async_client(transport=transport, **kw),
         ):
-            res_internal = await issue_refund(
+            # 1. <= $100 delegates via HMAC-signed POST without any Bearer token or local SQL
+            res_small = await issue_refund(
                 invoice_id=CHARLIE_INVOICE_ID,
                 amount="50.00",
                 reason="Autonomous billing adjustment",
-                idempotency_key="idemp-backend-1",
-                ctx=alice_v41_ctx,
+                idempotency_key="idemp-hmac-001",
+                ctx=alice_ctx,
             )
-            self.assertTrue(res_internal["success"], res_internal)
-            self.assertEqual(res_internal["data"]["refunded_amount"], "50.00")
+            self.assertTrue(res_small["success"], res_small)
+            self.assertEqual(res_small["data"]["refunded_amount"], "50.00")
             self.assertEqual(
                 seen_requests[-1][0],
                 f"http://backend.local/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund",
             )
-            self.assertEqual(seen_requests[-1][1]["x-actor-id"], ALICE_CONTEXT["user_id"])
-            self.assertEqual(seen_requests[-1][1]["x-org-id"], ALICE_CONTEXT["org_id"])
+            self.assertNotIn("authorization", seen_requests[-1][1])
+            self.assertEqual(seen_requests[-1][1]["x-service-id"], "mcp-service")
+            self.assertEqual(seen_requests[-1][2]["actor_id"], ALICE_CONTEXT["user_id"])
+            self.assertEqual(seen_requests[-1][2]["org_id"], ALICE_CONTEXT["org_id"])
             self.assertEqual(self.state.executed_queries, [])
 
-            # 2. > $100 in zero-JWT mode returns REQUIRES_APPROVAL without hitting HTTP or DB
-            count_before = len(seen_requests)
+            # 2. > $100 without approval_token returns REQUIRES_APPROVAL without hitting Backend
+            req_count_before = len(seen_requests)
             res_hitl = await issue_refund(
                 invoice_id=CHARLIE_INVOICE_ID,
                 amount="250.00",
-                reason="Over limit without Admin UI",
-                idempotency_key="idemp-backend-hitl",
-                ctx=alice_v41_ctx,
+                reason="Over limit without approval token",
+                idempotency_key="idemp-hitl-no-tok",
+                ctx=alice_ctx,
             )
             self.assertFalse(res_hitl["success"])
             self.assertEqual(res_hitl["error"]["code"], "REQUIRES_APPROVAL")
-            self.assertEqual(len(seen_requests), count_before)
+            self.assertEqual(len(seen_requests), req_count_before)
 
-            # 3. Bearer JWT path calls /api/v1/invoices/{id}/refund directly
-            alice_jwt = generate_jwt(ALICE_CONTEXT, lean=True)
-            res_jwt = await issue_refund(
+            # 3. > $100 WITH approval_token forwards cleanly to Backend /internal/invoices/{id}/refund
+            res_approved = await issue_refund(
                 invoice_id=CHARLIE_INVOICE_ID,
-                amount="50.00",
-                reason="JWT delegated refund",
-                idempotency_key="idemp-backend-jwt",
-                ctx=make_auth_context(alice_jwt),
+                amount="250.00",
+                reason="Admin-approved high-value refund",
+                idempotency_key="idemp-hitl-with-tok",
+                approval_token="backend-issued-approval-tok-xyz",
+                ctx=make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY),
             )
-            self.assertTrue(res_jwt["success"], res_jwt)
-            self.assertEqual(
-                seen_requests[-1][0],
-                f"http://backend.local/api/v1/invoices/{CHARLIE_INVOICE_ID}/refund",
-            )
-            self.assertEqual(seen_requests[-1][1]["authorization"], f"Bearer {alice_jwt}")
+            self.assertTrue(res_approved["success"], res_approved)
+            self.assertEqual(seen_requests[-1][2]["approval_token"], "backend-issued-approval-tok-xyz")
+            self.assertEqual(self.state.executed_queries, [])
 
-    async def test_backend_mode_error_translation_and_missing_config(self):
+            # 4. Out-of-band _REQUEST_IDEMPOTENCY_KEY from _meta and Idempotency-Key HTTP header
+            oob_meta_ctx = make_auth_context(
+                context=BOB_CONTEXT,
+                internal_service_key=_TEST_SERVICE_KEY,
+                idempotency_key="idemp-oob-meta-1",
+            )
+            res_oob1 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="30.00",
+                reason="Out of band idempotency meta",
+                ctx=oob_meta_ctx,
+            )
+            res_oob2 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="30.00",
+                reason="Out of band idempotency meta",
+                ctx=oob_meta_ctx,
+            )
+            self.assertTrue(res_oob1["success"] and res_oob2["success"])
+            self.assertEqual(seen_requests[-1][2]["idempotency_key"], "idemp-oob-meta-1")
+            self.assertTrue(res_oob2["data"]["idempotent_replay"])
+
+            oob_hdr_ctx = make_auth_context(
+                headers={
+                    "X-Internal-Service-Key": _TEST_SERVICE_KEY,
+                    "X-User-Context": json.dumps(BOB_CONTEXT),
+                    "Idempotency-Key": "idemp-oob-hdr-1",
+                },
+            )
+            res_hdr = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="20.00",
+                reason="Out of band HTTP header",
+                ctx=oob_hdr_ctx,
+            )
+            self.assertTrue(res_hdr["success"], res_hdr)
+            self.assertEqual(seen_requests[-1][2]["idempotency_key"], "idemp-oob-hdr-1")
+            self.assertIsNone(_REQUEST_IDEMPOTENCY_KEY.get())
+
+            # 5. Missing idempotency_key (both arg and out-of-band) -> VALIDATION_ERROR
+            res_no_idemp = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="20.00",
+                reason="Missing idempotency",
+                ctx=alice_ctx,
+            )
+            self.assertFalse(res_no_idemp["success"])
+            self.assertEqual(res_no_idemp["error"]["code"], "VALIDATION_ERROR")
+
+    async def test_backend_unavailable_404_and_missing_url_never_fall_back_to_sql(self):
         real_async_client = httpx.AsyncClient
-        mock_settings = MagicMock(
-            REFUND_EXECUTION_MODE="backend",
-            BACKEND_URL="http://backend.local",
-            INTERNAL_SERVICE_KEY="svc-bill-secret",
-            BACKEND_TIMEOUT=5.0,
-        )
-        alice_v41_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key="svc-bill-secret")
+        mock_billing_settings = _billing_settings_mock()
+        alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
         def not_found_route(_req: httpx.Request) -> httpx.Response:
-            return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "Not Found"}})
+            return httpx.Response(404, json={"detail": "Not Found"})
 
-        with patch("services.ticket_service.settings", mock_settings), patch(
-            "services.billing_client.settings", mock_settings
-        ), patch("utils.auth.settings", MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY="svc-bill-secret")), patch(
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
             "services.billing_client.httpx.AsyncClient",
             side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(not_found_route), **kw),
         ):
@@ -436,7 +486,7 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
                 amount="40.00",
                 reason="Route not deployed yet",
                 idempotency_key="idemp-route-404",
-                ctx=alice_v41_ctx,
+                ctx=alice_ctx,
             )
             self.assertFalse(res_unavail["success"])
             self.assertEqual(res_unavail["error"]["code"], "SERVICE_UNAVAILABLE")
@@ -444,9 +494,7 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
         def connect_err(_req: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("Connection refused")
 
-        with patch("services.ticket_service.settings", mock_settings), patch(
-            "services.billing_client.settings", mock_settings
-        ), patch("utils.auth.settings", MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY="svc-bill-secret")), patch(
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
             "services.billing_client.httpx.AsyncClient",
             side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(connect_err), **kw),
         ):
@@ -455,22 +503,23 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
                 amount="40.00",
                 reason="Backend down",
                 idempotency_key="idemp-net-err",
-                ctx=alice_v41_ctx,
+                ctx=alice_ctx,
             )
             self.assertFalse(res_net["success"])
             self.assertEqual(res_net["error"]["code"], "SERVICE_UNAVAILABLE")
 
-        no_url_settings = MagicMock(REFUND_EXECUTION_MODE="backend", BACKEND_URL="")
-        with patch("services.ticket_service.settings", no_url_settings):
+        with patch("services.billing_client.settings", _billing_settings_mock(backend_url="")):
             res_missing_url = await issue_refund(
                 invoice_id=CHARLIE_INVOICE_ID,
                 amount="40.00",
                 reason="No URL configured",
                 idempotency_key="idemp-no-url",
-                ctx=make_auth_context(context=ALICE_CONTEXT),
+                ctx=alice_ctx,
             )
             self.assertFalse(res_missing_url["success"])
             self.assertEqual(res_missing_url["error"]["code"], "SERVICE_UNAVAILABLE")
+
+        self.assertEqual(self.state.executed_queries, [])
 
 
 if __name__ == "__main__":

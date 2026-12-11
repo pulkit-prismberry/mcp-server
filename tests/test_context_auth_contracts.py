@@ -1,11 +1,11 @@
-"""Contract tests verifying exclusion of auth parameters from tool schemas,
-
-Context-based metadata auth propagation, concurrent isolation, and ContextVar cleanup.
-"""
+"""Contract tests verifying tool schema cleanliness, v4.1 context propagation, concurrency, and ContextVars."""
 import asyncio
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 from data.mock_identities import (
     ALICE_CONTEXT,
@@ -14,29 +14,26 @@ from data.mock_identities import (
     DAVE_CONTEXT,
 )
 from db.connection import DatabaseManager
-from server import mcp
+from server import create_http_app, create_mcp_server, mcp
 from tests.mock_db import (
     CHARLIE_INVOICE_ID,
     CHARLIE_TICKET_ID,
-    DAVE_TICKET_ID,
     OTHER_ORG_A_TICKET_ID,
     build_mock_db,
 )
 from tools.tickets import (
     add_internal_note,
-    create_ticket,
     get_ticket_details,
     issue_refund,
     search_tickets,
-    update_ticket_status,
 )
 from utils.auth import (
-    _REQUEST_BEARER_TOKEN,
+    _REQUEST_IDEMPOTENCY_KEY,
     _REQUEST_VERIFIED_CTX,
-    generate_approval_hmac,
-    generate_jwt,
     make_auth_context,
 )
+
+_TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
 
 CANONICAL_TOOL_NAMES = [
     "get_ticket_details",
@@ -54,15 +51,20 @@ FORBIDDEN_SCHEMA_FIELDS = {
     "user_context",
     "auth_token",
     "authorization",
+    "internal_service_key",
+    "x_internal_service_key",
     "ctx",
 }
 
 
-class TestToolSchemaCleanliness(unittest.IsolatedAsyncioTestCase):
-    """Verify tool schemas strictly exclude authentication and identity parameters."""
+def _auth_settings(key: str = _TEST_SERVICE_KEY, *, allow_meta: bool = True) -> MagicMock:
+    return MagicMock(ALLOW_META_CONTEXT=allow_meta, INTERNAL_SERVICE_KEY=key)
 
-    async def test_all_canonical_tool_schemas_exclude_auth_and_identity_parameters(self):
-        """Points 1 & 2: Ensure session_token, user_context, auth_token, authorization, ctx are absent."""
+
+class TestToolSchemaCleanliness(unittest.IsolatedAsyncioTestCase):
+    """Verify tool schemas strictly exclude auth fields and match v4.1 contract parameters."""
+
+    async def test_all_canonical_tool_schemas_exclude_auth_and_match_contract(self):
         tools = await mcp.list_tools()
         tools_by_name = {t.name: t for t in tools}
 
@@ -78,25 +80,33 @@ class TestToolSchemaCleanliness(unittest.IsolatedAsyncioTestCase):
                     f"Forbidden field '{forbidden}' found in schema for tool '{tool_name}'",
                 )
 
+        # Contract 1.6 checks
+        update_props = (tools_by_name["update_ticket_status"].inputSchema or {}).get("properties", {})
+        self.assertIn("resolution", update_props)
+        self.assertNotIn("reason", update_props)
+
+        refund_schema = tools_by_name["issue_refund"].inputSchema or {}
+        self.assertIn("idempotency_key", refund_schema.get("properties", {}))
+        self.assertNotIn("idempotency_key", refund_schema.get("required", []))
+
 
 class TestContextMetadataAuthentication(unittest.IsolatedAsyncioTestCase):
-    """Verify metadata authentication through ctx, rejection of missing/invalid auth, and direct DB execution."""
+    """Verify v4.1 metadata authentication through ctx and fail-closed rejection."""
 
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_metadata_authentication_works_through_ctx_request_context_meta(self):
-        """Point 3: Metadata auth works via FastMCP Context request_context.meta."""
         ctx = SimpleNamespace(
             request_context=SimpleNamespace(
-                meta={"authorization": f"Bearer {self.charlie_token}"},
+                meta={"internal_service_key": _TEST_SERVICE_KEY, "context": CHARLIE_CONTEXT},
                 request=None,
             )
         )
@@ -104,55 +114,48 @@ class TestContextMetadataAuthentication(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["success"])
         self.assertEqual(res["data"]["id"], CHARLIE_TICKET_ID)
 
-        # Verify direct PostgreSQL RLS context was applied
         self.assertIn(CHARLIE_CONTEXT["org_id"], self.state.rls_org_history)
         ticket_queries = [sql for sql, _ in self.state.executed_queries if "FROM tickets WHERE id = %s" in sql]
         self.assertEqual(len(ticket_queries), 1)
 
     async def test_missing_authentication_is_rejected(self):
-        """Point 4: Missing authentication (no ctx, or empty meta) is rejected with UNAUTHORIZED."""
-        # No ctx provided
         res1 = await get_ticket_details(CHARLIE_TICKET_ID)
         self.assertFalse(res1["success"])
         self.assertEqual(res1["error"]["code"], "UNAUTHORIZED")
 
-        # Empty meta in ctx
         empty_ctx = SimpleNamespace(request_context=SimpleNamespace(meta={}, request=None))
         res2 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=empty_ctx)
         self.assertFalse(res2["success"])
         self.assertEqual(res2["error"]["code"], "UNAUTHORIZED")
 
-        # Prompt-injected session_token without valid ctx
-        res3 = await get_ticket_details(CHARLIE_TICKET_ID, session_token=f"Bearer {self.charlie_token}")
+        res3 = await get_ticket_details(CHARLIE_TICKET_ID, user_context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
         self.assertFalse(res3["success"])
         self.assertEqual(res3["error"]["code"], "UNAUTHORIZED")
 
     async def test_invalid_authentication_is_rejected(self):
-        """Point 5: Invalid authentication (corrupt JWT or invalid scheme) is rejected with UNAUTHORIZED."""
-        bad_ctx = make_auth_context("invalid.jwt.token.here")
-        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_ctx)
+        wrong_key = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key="bad-key")
+        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=wrong_key)
         self.assertFalse(res["success"])
-        self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+        self.assertEqual(res["error"]["code"], "FORBIDDEN")
 
 
 class TestConcurrencyAndIsolation(unittest.IsolatedAsyncioTestCase):
-    """Verify concurrent requests with different fake tokens remain isolated."""
+    """Verify concurrent requests with different propagated contexts remain isolated."""
 
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
-    async def test_concurrent_requests_with_different_fake_tokens_remain_isolated(self):
-        """Point 6: 3 concurrent requests (Alice, Bob, Charlie) maintain strict per-request isolation."""
-        alice_ctx = make_auth_context(self.alice_token)
-        bob_ctx = make_auth_context(self.bob_token)
-        charlie_ctx = make_auth_context(self.charlie_token)
+    async def test_concurrent_requests_with_different_contexts_remain_isolated(self):
+        alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
         async def call_charlie():
             await asyncio.sleep(0.01)
@@ -188,36 +191,32 @@ class TestContextVarLifecycleAndExceptions(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_contextvars_reset_after_successful_invocation(self):
-        """Point 7a: ContextVars reset to None after normal execution."""
-        ctx = make_auth_context(self.bob_token)
+        ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY, idempotency_key="k-1")
         res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)
         self.assertTrue(res["success"])
 
         self.assertIsNone(_REQUEST_VERIFIED_CTX.get())
-        self.assertIsNone(_REQUEST_BEARER_TOKEN.get())
+        self.assertIsNone(_REQUEST_IDEMPOTENCY_KEY.get())
 
     async def test_contextvars_reset_after_permission_denied(self):
-        """Point 7b: ContextVars reset to None after permission denied error."""
-        charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        ctx = make_auth_context(charlie_token)
-
-        # Charlie attempting staff internal note -> FORBIDDEN
+        ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
         res = await add_internal_note(CHARLIE_TICKET_ID, "Unauthorized note", ctx=ctx)
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
 
         self.assertIsNone(_REQUEST_VERIFIED_CTX.get())
-        self.assertIsNone(_REQUEST_BEARER_TOKEN.get())
+        self.assertIsNone(_REQUEST_IDEMPOTENCY_KEY.get())
 
     async def test_contextvars_reset_after_unhandled_exception(self):
-        """Point 7c: ContextVars reset to None even if tool body raises unhandled exception."""
-        ctx = make_auth_context(self.bob_token)
+        ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
         with patch("services.ticket_service.TicketService.get_ticket", side_effect=RuntimeError("Simulated failure")):
             res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)
@@ -225,40 +224,36 @@ class TestContextVarLifecycleAndExceptions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["error"]["code"], "INTERNAL_ERROR")
 
         self.assertIsNone(_REQUEST_VERIFIED_CTX.get())
-        self.assertIsNone(_REQUEST_BEARER_TOKEN.get())
+        self.assertIsNone(_REQUEST_IDEMPOTENCY_KEY.get())
 
 
 class TestRBACAndTenantIsolation(unittest.IsolatedAsyncioTestCase):
-    """Verify Points 8 & 9: Existing Backend delegation, RBAC, and tenant isolation behavior remains intact."""
+    """Verify tenant isolation, RBAC, and Backend refund delegation integrity."""
 
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.alice_token = generate_jwt(ALICE_CONTEXT, lean=True)
-        self.bob_token = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.dave_token = generate_jwt(DAVE_CONTEXT, lean=True)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_cross_tenant_access_blocked(self):
-        """Dave (Org B) cannot view Charlie's ticket (Org A)."""
-        dave_ctx = make_auth_context(self.dave_token)
+        dave_ctx = make_auth_context(context=DAVE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
         res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=dave_ctx)
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_customer_cannot_view_other_tickets_in_same_org(self):
-        """Charlie (Customer) cannot view another customer's ticket in Org A."""
-        charlie_ctx = make_auth_context(self.charlie_token)
+        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
         res = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=charlie_ctx)
         self.assertFalse(res["success"])
         self.assertEqual(res["error"]["code"], "NOT_FOUND")
 
     async def test_role_based_action_refund_permissions(self):
-        """Customer and restricted staff lacking refund.issue get FORBIDDEN; Bob/Alice with perm succeed."""
-        charlie_ctx = make_auth_context(self.charlie_token)
+        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
         res_charlie = await issue_refund(
             invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
@@ -269,38 +264,57 @@ class TestRBACAndTenantIsolation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_charlie["success"])
         self.assertEqual(res_charlie["error"]["code"], "FORBIDDEN")
 
-        bob_ctx = make_auth_context(self.bob_token)
-        res_bob = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="50.00",
-            reason="Support agent small refund",
-            idempotency_key="idemp_rbac_check_bob",
-            ctx=bob_ctx,
-        )
-        self.assertTrue(res_bob["success"], res_bob)
-        self.assertEqual(res_bob["data"]["refunded_amount"], "50.00")
+        def mock_backend(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "invoice_id": CHARLIE_INVOICE_ID,
+                    "amount": body["amount"],
+                    "status": "partially_refunded",
+                    "refunded_amount": body["amount"],
+                    "remaining_balance": "375.00",
+                    "idempotency_key": body["idempotency_key"],
+                },
+            )
 
-        alice_ctx = make_auth_context(self.alice_token)
-        hmac_tok = generate_approval_hmac(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount=125.00,
-            org_id=ALICE_CONTEXT["org_id"],
-            approver_id=ALICE_CONTEXT["user_id"],
+        real_async_client = httpx.AsyncClient
+        mock_billing_settings = MagicMock(
+            BACKEND_URL="http://backend.local",
+            INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY,
+            INTERNAL_SERVICE_ID="mcp-service",
+            BACKEND_TIMEOUT=5.0,
         )
-        res_alice = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="125.00",
-            reason="Approved refund",
-            idempotency_key="idemp_rbac_check_2",
-            approval_token=hmac_tok,
-            ctx=alice_ctx,
-        )
-        self.assertTrue(res_alice["success"])
-        self.assertEqual(res_alice["data"]["status"], "partially_refunded")
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
+            "services.billing_client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(mock_backend), **kw),
+        ):
+            bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+            res_bob = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="50.00",
+                reason="Support agent small refund",
+                idempotency_key="idemp_rbac_check_bob",
+                ctx=bob_ctx,
+            )
+            self.assertTrue(res_bob["success"], res_bob)
+            self.assertEqual(res_bob["data"]["refunded_amount"], "50.00")
+
+            alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+            res_alice = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="125.00",
+                reason="Approved refund",
+                idempotency_key="idemp_rbac_check_2",
+                approval_token="backend-signed-approval-token",
+                ctx=alice_ctx,
+            )
+            self.assertTrue(res_alice["success"], res_alice)
+            self.assertEqual(res_alice["data"]["status"], "partially_refunded")
 
 
 class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
-    """Verify CONTRACTS v4.1 zero-JWT pre-resolved context via MCP _meta / HTTP headers."""
+    """Verify CONTRACTS v4.1 fail-closed zero-JWT context propagation over STDIO & Streamable HTTP."""
 
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
@@ -310,8 +324,9 @@ class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
         DatabaseManager.set_connection_factory(None)
 
     async def test_meta_context_succeeds_with_zero_jwt_and_zero_auth_sql(self):
-        ctx = make_auth_context(context=CHARLIE_CONTEXT)
-        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)
+        ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        with patch("utils.auth.settings", _auth_settings()):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)
 
         self.assertTrue(res["success"], res)
         self.assertEqual(res["data"]["id"], CHARLIE_TICKET_ID)
@@ -323,74 +338,67 @@ class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
             if any(tbl in sql for tbl in ("FROM users", "FROM roles", "FROM role_permissions"))
         ]
         self.assertEqual(auth_queries, [])
-        self.assertIsNone(_REQUEST_BEARER_TOKEN.get())
         self.assertIsNone(_REQUEST_VERIFIED_CTX.get())
 
-    async def test_meta_context_enforces_rbac_and_customer_ownership(self):
-        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT)
-        dave_ctx = make_auth_context(context=DAVE_CONTEXT)
-
-        res_other_cust = await get_ticket_details(OTHER_ORG_A_TICKET_ID, ctx=charlie_ctx)
-        self.assertFalse(res_other_cust["success"])
-        self.assertEqual(res_other_cust["error"]["code"], "NOT_FOUND")
-
-        res_note = await add_internal_note(CHARLIE_TICKET_ID, "Blocked customer whisper", ctx=charlie_ctx)
-        self.assertFalse(res_note["success"])
-        self.assertEqual(res_note["error"]["code"], "FORBIDDEN")
-
-        res_cross_org = await get_ticket_details(CHARLIE_TICKET_ID, ctx=dave_ctx)
-        self.assertFalse(res_cross_org["success"])
-        self.assertEqual(res_cross_org["error"]["code"], "NOT_FOUND")
-
     async def test_meta_context_rejects_invalid_and_prompt_injected_payloads(self):
-        bad_json_ctx = SimpleNamespace(request_context=SimpleNamespace(meta={"context": "{bad json"}, request=None))
-        res_bad_json = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_json_ctx)
-        self.assertFalse(res_bad_json["success"])
-        self.assertEqual(res_bad_json["error"]["code"], "UNAUTHORIZED")
+        with patch("utils.auth.settings", _auth_settings()):
+            bad_json_ctx = make_auth_context(internal_service_key=_TEST_SERVICE_KEY, meta={"context": "{bad json"})
+            res_bad_json = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_json_ctx)
+            self.assertFalse(res_bad_json["success"])
+            self.assertEqual(res_bad_json["error"]["code"], "UNAUTHORIZED")
 
-        bad_uuid_ctx = make_auth_context(
-            context={**CHARLIE_CONTEXT, "org_id": "not-a-uuid"}
-        )
-        res_bad_uuid = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_uuid_ctx)
-        self.assertFalse(res_bad_uuid["success"])
-        self.assertEqual(res_bad_uuid["error"]["code"], "UNAUTHORIZED")
+            bad_uuid_ctx = make_auth_context(
+                context={**CHARLIE_CONTEXT, "org_id": "not-a-uuid"},
+                internal_service_key=_TEST_SERVICE_KEY,
+            )
+            res_bad_uuid = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_uuid_ctx)
+            self.assertFalse(res_bad_uuid["success"])
+            self.assertEqual(res_bad_uuid["error"]["code"], "UNAUTHORIZED")
 
-        missing_perms_ctx = make_auth_context(
-            context={
-                "user_id": ALICE_CONTEXT["user_id"],
-                "org_id": ALICE_CONTEXT["org_id"],
-                "role": "Org_Admin",
-            }
-        )
-        res_no_perms = await get_ticket_details(CHARLIE_TICKET_ID, ctx=missing_perms_ctx)
-        self.assertFalse(res_no_perms["success"])
-        self.assertEqual(res_no_perms["error"]["code"], "UNAUTHORIZED")
+            missing_perms_ctx = make_auth_context(
+                context={
+                    "user_id": ALICE_CONTEXT["user_id"],
+                    "org_id": ALICE_CONTEXT["org_id"],
+                    "role": "Org_Admin",
+                },
+                internal_service_key=_TEST_SERVICE_KEY,
+            )
+            res_no_perms = await get_ticket_details(CHARLIE_TICKET_ID, ctx=missing_perms_ctx)
+            self.assertFalse(res_no_perms["success"])
+            self.assertEqual(res_no_perms["error"]["code"], "UNAUTHORIZED")
 
-        disabled_ctx = make_auth_context(context={**CHARLIE_CONTEXT, "is_active": False})
-        res_disabled = await get_ticket_details(CHARLIE_TICKET_ID, ctx=disabled_ctx)
-        self.assertFalse(res_disabled["success"])
-        self.assertEqual(res_disabled["error"]["code"], "UNAUTHORIZED")
+            disabled_ctx = make_auth_context(
+                context={**CHARLIE_CONTEXT, "is_active": False},
+                internal_service_key=_TEST_SERVICE_KEY,
+            )
+            res_disabled = await get_ticket_details(CHARLIE_TICKET_ID, ctx=disabled_ctx)
+            self.assertFalse(res_disabled["success"])
+            self.assertEqual(res_disabled["error"]["code"], "UNAUTHORIZED")
 
-        res_kwarg_spoof = await get_ticket_details(CHARLIE_TICKET_ID, context=ALICE_CONTEXT, caller_context=ALICE_CONTEXT)
-        self.assertFalse(res_kwarg_spoof["success"])
-        self.assertEqual(res_kwarg_spoof["error"]["code"], "UNAUTHORIZED")
+            res_kwarg_spoof = await get_ticket_details(
+                CHARLIE_TICKET_ID,
+                context=ALICE_CONTEXT,
+                caller_context=ALICE_CONTEXT,
+                internal_service_key=_TEST_SERVICE_KEY,
+            )
+            self.assertFalse(res_kwarg_spoof["success"])
+            self.assertEqual(res_kwarg_spoof["error"]["code"], "UNAUTHORIZED")
 
-        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT)
-        res_escalate = await add_internal_note(
-            CHARLIE_TICKET_ID,
-            "Escalation via context kwarg",
-            context=ALICE_CONTEXT,
-            ctx=charlie_ctx,
-        )
-        self.assertFalse(res_escalate["success"])
-        self.assertEqual(res_escalate["error"]["code"], "FORBIDDEN")
+            charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+            res_escalate = await add_internal_note(
+                CHARLIE_TICKET_ID,
+                "Escalation via context kwarg",
+                context=ALICE_CONTEXT,
+                ctx=charlie_ctx,
+            )
+            self.assertFalse(res_escalate["success"])
+            self.assertEqual(res_escalate["error"]["code"], "FORBIDDEN")
 
     async def test_meta_context_respects_internal_service_key_and_toggle(self):
         unkeyed_ctx = make_auth_context(context=BOB_CONTEXT)
         with patch("utils.auth.settings") as mock_settings:
             mock_settings.ALLOW_META_CONTEXT = True
             mock_settings.INTERNAL_SERVICE_KEY = "svc-secret-123"
-            mock_settings.VERIFY_TOKEN_MODE = "database"
             mock_settings.REQUIRE_AUTH_CONTEXT = True
 
             res_missing = await get_ticket_details(CHARLIE_TICKET_ID, ctx=unkeyed_ctx)
@@ -400,7 +408,7 @@ class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
             bad_key_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key="wrong-key")
             res_wrong = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_key_ctx)
             self.assertFalse(res_wrong["success"])
-            self.assertEqual(res_wrong["error"]["code"], "UNAUTHORIZED")
+            self.assertEqual(res_wrong["error"]["code"], "FORBIDDEN")
 
             good_key_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key="svc-secret-123")
             res_ok = await get_ticket_details(CHARLIE_TICKET_ID, ctx=good_key_ctx)
@@ -412,14 +420,8 @@ class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_disabled["error"]["code"], "UNAUTHORIZED")
 
     async def test_streamable_http_x_user_context_header_propagation(self):
-        import json
-        import httpx
-        from mcp.server.fastmcp import FastMCP
-        from tools import register_tools
-
-        http_mcp = FastMCP("HTTP Context Test", host="127.0.0.1", port=8001)
-        register_tools(http_mcp)
-        asgi_app = http_mcp.streamable_http_app()
+        http_mcp = create_mcp_server(host="127.0.0.1", port=8001)
+        asgi_app = create_http_app(http_mcp, transport="streamable-http")
 
         base_headers = {
             "Accept": "application/json, text/event-stream",
@@ -434,12 +436,29 @@ class TestV41ZeroJWTContextPropagation(unittest.IsolatedAsyncioTestCase):
         with patch("utils.auth.settings") as mock_settings:
             mock_settings.ALLOW_META_CONTEXT = True
             mock_settings.INTERNAL_SERVICE_KEY = "svc-http-secret"
-            mock_settings.VERIFY_TOKEN_MODE = "database"
             mock_settings.REQUIRE_AUTH_CONTEXT = True
 
             async with http_mcp.session_manager.run():
                 transport = httpx.ASGITransport(app=asgi_app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8001") as client:
+                    # Forged Org_Admin in _meta without HTTP header is rejected at ASGI middleware (401)
+                    forged_resp = await client.post(
+                        "/mcp",
+                        headers=base_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "forged", "version": "1.0"},
+                                "_meta": {"context": ALICE_CONTEXT, "internal_service_key": "svc-http-secret"},
+                            },
+                        },
+                    )
+                    self.assertEqual(forged_resp.status_code, 401)
+
                     init_resp = await client.post(
                         "/mcp",
                         headers=v41_headers,

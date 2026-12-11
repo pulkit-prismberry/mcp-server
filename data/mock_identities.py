@@ -1,7 +1,7 @@
 """Deterministic test identities mandated by Team Contract v4.1 Locked (Section 1).
 
-Used for local unit tests, live MCP client testing, and offline dev mode
-(`VERIFY_TOKEN_MODE=local`). Matches support_ai-backend/app/scripts/seed.py.
+Used for local unit tests, live MCP client testing, and propagated caller context
+fixtures (`_meta.context` / `X-User-Context`). Matches support_ai-backend/app/scripts/seed.py.
 """
 from typing import Any
 

@@ -1,4 +1,4 @@
-"""Configuration settings for the MCP server and direct PostgreSQL execution."""
+"""Configuration settings for the MCP server and direct PostgreSQL execution (Contract v4.1)."""
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,13 +15,16 @@ BASE_DIR = Path(__file__).resolve().parent
 
 @dataclass(frozen=True)
 class Settings:
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
     SERVER_NAME: str = os.getenv("MCP_SERVER_NAME", "Multi-Tenant Support AI")
     DATA_DIR: Path = BASE_DIR / "data"
 
-    # MCP Server Transport (stdio default; streamable-http / sse for GUI Inspectors & HTTP clients)
-    MCP_TRANSPORT: str = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    # MCP Server Transport (CONTRACTS v4.1 defaults to streamable-http /mcp; stdio is local dev fallback)
+    MCP_TRANSPORT: str = os.getenv("MCP_TRANSPORT", "streamable-http").strip().lower()
     MCP_HOST: str = os.getenv("MCP_HOST", "127.0.0.1")
     MCP_PORT: int = int(os.getenv("MCP_PORT", "8001"))
+    MCP_ALLOWED_HOSTS: str = os.getenv("MCP_ALLOWED_HOSTS", "").strip()
+    MCP_ALLOWED_ORIGINS: str = os.getenv("MCP_ALLOWED_ORIGINS", "").strip()
 
     # Direct PostgreSQL Database Integration (AWS RDS / Neon / Local PostgreSQL)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "")
@@ -32,24 +35,25 @@ class Settings:
     DB_POOL_MIN_SIZE: int = max(1, int(os.getenv("DB_POOL_MIN_SIZE", "1")))
     DB_POOL_SIZE: int = max(1, int(os.getenv("DB_POOL_SIZE", "5")))
 
-    # Token / Context verification mode: 'auto' | 'database' | 'local' ('remote'/'db' map to 'database')
-    VERIFY_TOKEN_MODE: str = os.getenv("VERIFY_TOKEN_MODE", "auto").lower()
-    REQUIRE_AUTH_CONTEXT: bool = os.getenv("REQUIRE_AUTH_CONTEXT", "true").lower() in ("true", "1", "yes")
-    # CONTRACTS v4.1: accept pre-resolved caller context propagated via MCP _meta / X-User-Context
+    # Fail-closed v4.1 service authentication & propagated caller context (Backend is sole JWT authority)
+    REQUIRE_AUTH_CONTEXT: bool = True
     ALLOW_META_CONTEXT: bool = os.getenv("ALLOW_META_CONTEXT", "true").lower() in ("true", "1", "yes")
     INTERNAL_SERVICE_KEY: str = os.getenv("INTERNAL_SERVICE_KEY", "").strip()
+    INTERNAL_SERVICE_ID: str = os.getenv("INTERNAL_SERVICE_ID", "mcp-service").strip() or "mcp-service"
 
-    # CONTRACTS v4.1 Hybrid Billing Authority (`issue_refund` delegation to support_ai-backend)
+    # CONTRACTS v4.1 Backend Financial Authority (`issue_refund` delegates strictly to Backend)
     BACKEND_URL: str = os.getenv("BACKEND_URL", "").strip().rstrip("/")
     BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "15.0"))
-    # 'auto' (use Backend HTTP when BACKEND_URL is set, else DB fallback) | 'backend' | 'database'
-    REFUND_EXECUTION_MODE: str = os.getenv("REFUND_EXECUTION_MODE", "auto").strip().lower()
 
-    # JWT Settings (HS256 pinned)
-    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production-min-32-chars")
-    JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
-    JWT_ISSUER: str = os.getenv("JWT_ISSUER", "support-ai-backend")
-    JWT_AUDIENCE: str = os.getenv("JWT_AUDIENCE", "support-ai-services")
+
+def require_internal_service_key() -> str:
+    """Return configured non-empty INTERNAL_SERVICE_KEY or raise RuntimeError (fail-closed)."""
+    key = (settings.INTERNAL_SERVICE_KEY or "").strip()
+    if not key:
+        raise RuntimeError(
+            "INTERNAL_SERVICE_KEY must be set to a non-empty secret before starting MCP in production."
+        )
+    return key
 
 
 settings = Settings()

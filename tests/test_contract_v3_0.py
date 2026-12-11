@@ -1,6 +1,9 @@
-"""Comprehensive unit test suite for Team Contract v3.0/v3.1 (Direct PostgreSQL MCP)."""
+"""Comprehensive unit test suite for Team Contract v4.1 (Direct PostgreSQL + Backend Refunds)."""
+import json
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 from data.mock_identities import (
     ALICE_CONTEXT,
@@ -27,20 +30,17 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from utils.auth import (
-    decode_raw_jwt_claims,
-    generate_approval_hmac,
-    generate_jwt,
-    has_permission,
-    make_auth_context,
-    resolve_auth_me,
-    update_live_user_role,
-    verify_jwt,
-)
+from utils.auth import has_permission, make_auth_context
+
+_TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
+
+
+def _auth_settings() -> MagicMock:
+    return MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY)
 
 
 class TestContractV30IdentitiesAndAuth(unittest.TestCase):
-    """Tests Section 1 & Section 2: Deterministic Identities, Lean Tokens, /api/v1/auth/me."""
+    """Tests Section 1: Deterministic Identities and Zero-JWT Propagation Contract."""
 
     def test_deterministic_identities_and_metadata(self):
         self.assertEqual(ALICE_CONTEXT["user_id"], "aaaaaaa1-1111-1111-1111-111111111111")
@@ -63,63 +63,9 @@ class TestContractV30IdentitiesAndAuth(unittest.TestCase):
         self.assertEqual(DAVE_CONTEXT["user_id"], "ddddddd2-2222-2222-2222-222222222222")
         self.assertEqual(DAVE_CONTEXT["org_id"], "22222222-2222-2222-2222-222222222222")
 
-    def test_lean_jwt_claims_structure(self):
-        """Verify token is lean: role, org_id, and permissions are NOT baked into JWT (Section 2.B)."""
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        raw_claims = decode_raw_jwt_claims(token)
-        self.assertEqual(raw_claims["sub"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(raw_claims["user_id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(raw_claims["iss"], "support-ai-backend")
-        self.assertEqual(raw_claims["aud"], "support-ai-services")
-        self.assertIn("exp", raw_claims)
-        self.assertIn("iat", raw_claims)
-        self.assertNotIn("role", raw_claims)
-        self.assertNotIn("org_id", raw_claims)
-        self.assertNotIn("permissions", raw_claims)
-
-    def test_dynamic_live_resolution_and_instant_revocation(self):
-        """Verify dynamic resolution and zero-lag permission revocation (Section 2.B & 2.C)."""
-        alice_uuid = ALICE_CONTEXT["user_id"]
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-
-        verified = verify_jwt(token)
-        self.assertEqual(verified["role"], "Org_Admin")
-        self.assertIn("*", verified["permissions"])
-
-        try:
-            update_live_user_role(alice_uuid, new_role="Auditor", new_permissions=["ticket.read:org"])
-            updated_verified = verify_jwt(token)
-            self.assertEqual(updated_verified["role"], "Auditor")
-            self.assertEqual(updated_verified["permissions"], ["ticket.read:org"])
-        finally:
-            update_live_user_role(alice_uuid, new_role="Org_Admin", new_permissions=["*"])
-
-    def test_auth_me_endpoint_resolution(self):
-        """Verify GET /api/v1/auth/me resolution schema and disabled user handling (Contract v3.1 Section 2.C)."""
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
-            status_code, me_data = resolve_auth_me("alice")
-        self.assertEqual(status_code, 200)
-        self.assertEqual(me_data["id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(me_data["user_id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(me_data["email"], "alice@orga.com")
-        self.assertEqual(me_data["full_name"], "Alice Admin")
-        self.assertEqual(me_data["org_id"], ALICE_CONTEXT["org_id"])
-        self.assertIsNone(me_data["customer_id"])
-        self.assertEqual(me_data["role"], "Org_Admin")
-        self.assertEqual(me_data["permissions"], ["*"])
-        self.assertEqual(me_data["authorized_kb_tiers"], ["public", "internal_staff", "admin_only"])
-
-        disabled_context = dict(ALICE_CONTEXT)
-        disabled_context["is_active"] = False
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
-            status_code, err_data = resolve_auth_me(disabled_context)
-        self.assertEqual(status_code, 401)
-        self.assertEqual(err_data["error"]["code"], "UNAUTHORIZED")
-        self.assertEqual(err_data["error"]["message"], "Account is disabled")
-
 
 class TestContractV30HealthProbes(unittest.IsolatedAsyncioTestCase):
-    """Tests Section 3.C: Liveness vs Readiness Probes."""
+    """Tests Liveness, Readiness, and Health Probes."""
 
     def setUp(self) -> None:
         factory, _ = build_mock_db()
@@ -160,22 +106,21 @@ class TestContractV30RBACAndCanonicalPermissions(unittest.TestCase):
         self.assertTrue(has_permission(admin_user, "refund.issue"))
 
 
-class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
-    """Tests Section 6: The 6 Canonical MCP Tools and Negative Test Matrix directly against PostgreSQL."""
+class TestContractV30TheCanonicalTools(unittest.IsolatedAsyncioTestCase):
+    """Tests Canonical MCP Tools and Negative Test Matrix against PostgreSQL & Backend Refunds."""
 
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
-        self.alice_ctx = make_auth_context(self.alice_tok)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
-        self.dave_ctx = make_auth_context(self.dave_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.dave_ctx = make_auth_context(context=DAVE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_tool1_get_ticket_details(self):
@@ -227,9 +172,15 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool4_update_ticket_status(self):
         self.state.tickets[CHARLIE_TICKET_ID]["status"] = "resolved"
-        res1 = await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=self.charlie_ctx)
+        res1 = await update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "closed",
+            resolution="Confirmed with customer.",
+            ctx=self.charlie_ctx,
+        )
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "closed")
+        self.assertEqual(res1["data"]["resolution"], "Confirmed with customer.")
 
         res2 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.charlie_ctx)
         self.assertFalse(res2.get("success"))
@@ -258,7 +209,7 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
         self.assertIn("author_id", data)
         self.assertEqual(data["note"], "Staff investigation note.")
 
-    async def test_tool6_issue_refund(self):
+    async def test_tool6_issue_refund_delegation_and_idempotency(self):
         res1 = await issue_refund(
             invoice_id=CHARLIE_INVOICE_ID,
             amount="50.00",
@@ -280,45 +231,74 @@ class TestContractV30The6CanonicalTools(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res2.get("success"))
         self.assertEqual(res2["error"]["code"], "REQUIRES_APPROVAL")
 
-        hmac_token = generate_approval_hmac(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount=150.00,
-            org_id=ALICE_CONTEXT["org_id"],
-            approver_id=ALICE_CONTEXT["user_id"],
-        )
-        res3 = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="150.00",
-            reason="Approved refund via HMAC token",
-            idempotency_key="idemp_alice_hmac_v3",
-            approval_token=hmac_token,
-            ctx=self.alice_ctx,
-        )
-        self.assertTrue(res3.get("success"))
-        self.assertEqual(res3["data"]["status"], "partially_refunded")
+        idemp_cache: dict[str, dict] = {}
+        consumed_tokens: set[str] = set()
 
-        res3_cached = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="150.00",
-            reason="Approved refund via HMAC token",
-            idempotency_key="idemp_alice_hmac_v3",
-            approval_token=hmac_token,
-            ctx=self.alice_ctx,
-        )
-        self.assertTrue(res3_cached.get("success"))
-        self.assertEqual(res3_cached["data"]["idempotency_key"], "idemp_alice_hmac_v3")
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            idemp = body["idempotency_key"]
+            tok = body.get("approval_token")
+            if idemp in idemp_cache:
+                return httpx.Response(200, json=idemp_cache[idemp])
+            if tok in consumed_tokens:
+                return httpx.Response(403, json={"detail": "Approval token has already been consumed."})
+            if tok:
+                consumed_tokens.add(tok)
+            payload = {
+                "invoice_id": CHARLIE_INVOICE_ID,
+                "amount": body["amount"],
+                "status": "partially_refunded",
+                "refunded_amount": body["amount"],
+                "remaining_balance": "350.00",
+                "idempotency_key": idemp,
+            }
+            idemp_cache[idemp] = payload
+            return httpx.Response(200, json=payload)
 
-        res4 = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="150.00",
-            reason="Attempting reuse of consumed token",
-            idempotency_key="idemp_alice_replayed_token_v3",
-            approval_token=hmac_token,
-            ctx=self.alice_ctx,
+        real_async_client = httpx.AsyncClient
+        mock_billing_settings = MagicMock(
+            BACKEND_URL="http://backend.local",
+            INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY,
+            INTERNAL_SERVICE_ID="mcp-service",
+            BACKEND_TIMEOUT=5.0,
         )
-        self.assertFalse(res4.get("success"))
-        self.assertEqual(res4["error"]["code"], "FORBIDDEN")
-        self.assertIn("consumed", res4["error"]["message"])
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
+            "services.billing_client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(handler), **kw),
+        ):
+            res3 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="150.00",
+                reason="Approved refund via backend token",
+                idempotency_key="idemp_alice_hmac_v3",
+                approval_token="backend-token-v41",
+                ctx=self.bob_ctx,
+            )
+            self.assertTrue(res3.get("success"), res3)
+            self.assertEqual(res3["data"]["status"], "partially_refunded")
+
+            res3_cached = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="150.00",
+                reason="Approved refund via backend token",
+                idempotency_key="idemp_alice_hmac_v3",
+                approval_token="backend-token-v41",
+                ctx=self.bob_ctx,
+            )
+            self.assertTrue(res3_cached.get("success"))
+            self.assertEqual(res3_cached["data"]["idempotency_key"], "idemp_alice_hmac_v3")
+
+            res4 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="150.00",
+                reason="Attempting reuse of consumed token",
+                idempotency_key="idemp_alice_replayed_token_v3",
+                approval_token="backend-token-v41",
+                ctx=self.bob_ctx,
+            )
+            self.assertFalse(res4.get("success"))
+            self.assertEqual(res4["error"]["code"], "FORBIDDEN")
+            self.assertIn("consumed", res4["error"]["message"])
 
 
 if __name__ == "__main__":

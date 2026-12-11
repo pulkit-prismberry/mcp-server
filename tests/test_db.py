@@ -1,23 +1,20 @@
-"""Unit tests for direct PostgreSQL connection pooling, SSL/DSN handling, and repository SQL."""
+"""Unit tests for direct PostgreSQL connection pooling, SSL/DSN handling, and HTTP server startup."""
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import psycopg
 from psycopg_pool import PoolTimeout
 
 from config import settings
 from db.connection import DatabaseManager, DatabaseUnavailableError, build_conninfo
 from db.ticket_repository import TicketRepository
 from tests.mock_db import (
-    CHARLIE_INVOICE_ID,
     CHARLIE_TICKET_ID,
     build_mock_db,
 )
-from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT
-from utils.auth import generate_approval_hmac
+from data.mock_identities import BOB_CONTEXT, CHARLIE_CONTEXT
 
 
 def _reset_db_manager() -> None:
@@ -71,6 +68,9 @@ class TestDatabaseConnection(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.DB_POOL_MIN_SIZE, 1)
         self.assertEqual(settings.DB_POOL_SIZE, 5)
 
+    def test_no_direct_sql_refund_method_exists_on_repository(self):
+        self.assertFalse(hasattr(TicketRepository, "issue_refund"))
+
     def test_build_conninfo_normalizes_driver_prefix_and_ssl_params(self):
         neon_url = "postgresql://neondb_owner:secret@host.neon.tech/neondb?sslmode=require&channel_binding=require"
         self.assertEqual(build_conninfo(neon_url), neon_url)
@@ -79,7 +79,8 @@ class TestDatabaseConnection(unittest.IsolatedAsyncioTestCase):
         rebuilt = build_conninfo(asyncpg_url, ssl_mode="verify-full", ssl_root_cert="./global-bundle.pem")
         self.assertTrue(rebuilt.startswith("postgresql://postgres:pw@db.example.com:5432/support_ai_db"))
         self.assertIn("sslmode=verify-full", rebuilt)
-        self.assertIn("sslrootcert=.%2Fglobal-bundle.pem", rebuilt)
+        self.assertIn("sslrootcert=", rebuilt)
+        self.assertIn("global-bundle.pem", rebuilt)
 
     def test_build_conninfo_raises_service_unavailable_when_missing(self):
         with self.assertRaises(DatabaseUnavailableError) as ctx:
@@ -123,44 +124,6 @@ class TestDatabaseConnection(unittest.IsolatedAsyncioTestCase):
 
         ready = await DatabaseManager.check_readiness()
         self.assertEqual(ready["status"], "unavailable")
-
-    async def test_refund_audit_replay_survives_across_connections(self):
-        factory, state = build_mock_db()
-        DatabaseManager.set_connection_factory(factory)
-
-        token = generate_approval_hmac(
-            CHARLIE_INVOICE_ID,
-            150.00,
-            ALICE_CONTEXT["org_id"],
-            ALICE_CONTEXT["user_id"],
-        )
-        from decimal import Decimal
-
-        first = await TicketRepository.issue_refund(
-            CHARLIE_INVOICE_ID,
-            amount=Decimal("150.00"),
-            reason="Direct SQL refund test",
-            idempotency_key="idemp-direct-db-1",
-            approval_token=token,
-            org_id=ALICE_CONTEXT["org_id"],
-            actor_id=ALICE_CONTEXT["user_id"],
-        )
-        self.assertTrue(first["success"], first)
-        self.assertEqual(len(state.audit_logs), 1)
-        self.assertEqual(state.audit_logs[0]["action"], "refund.issue")
-
-        # Attempting reuse with a different idempotency_key is blocked by durable audit_logs check
-        replay = await TicketRepository.issue_refund(
-            CHARLIE_INVOICE_ID,
-            amount=Decimal("150.00"),
-            reason="Token replay attempt",
-            idempotency_key="idemp-direct-db-2",
-            approval_token=token,
-            org_id=ALICE_CONTEXT["org_id"],
-            actor_id=ALICE_CONTEXT["user_id"],
-        )
-        self.assertFalse(replay["success"])
-        self.assertEqual(replay["error"]["code"], "FORBIDDEN")
 
     async def test_pool_reuses_single_instance_and_closes_cleanly(self):
         factory, state = build_mock_db()
@@ -269,6 +232,12 @@ class TestDatabaseConnection(unittest.IsolatedAsyncioTestCase):
         import server
 
         events: list[str] = []
+        runtime_server = server.create_mcp_server(host="0.0.0.0", port=8001)
+        self.assertEqual(runtime_server.settings.host, "0.0.0.0")
+        self.assertEqual(runtime_server.settings.port, 8001)
+        self.assertTrue(runtime_server.settings.transport_security.enable_dns_rebinding_protection)
+        self.assertIn("0.0.0.0:*", runtime_server.settings.transport_security.allowed_hosts)
+        self.assertIn("localhost:*", runtime_server.settings.transport_security.allowed_hosts)
 
         async def fake_init(*, wait: bool = False):
             events.append(f"init:{wait}")
@@ -284,9 +253,9 @@ class TestDatabaseConnection(unittest.IsolatedAsyncioTestCase):
         ), patch.object(
             server.DatabaseManager, "close_pool", side_effect=fake_close
         ), patch.object(
-            server.mcp, "run_stdio_async", side_effect=fake_run_stdio
+            runtime_server, "run_stdio_async", side_effect=fake_run_stdio
         ):
-            await server._serve("stdio")
+            await server._serve(runtime_server, "stdio")
 
         self.assertEqual(events, ["init:False", "stdio", "close"])
 

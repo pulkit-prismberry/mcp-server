@@ -1,6 +1,9 @@
-"""Comprehensive unit test suite for Contract v2.3 / v3.1 (Direct PostgreSQL MCP)."""
+"""Comprehensive contract regression tests for Direct PostgreSQL MCP & Backend Refunds."""
+import json
 import unittest
 from unittest.mock import MagicMock, patch
+
+import httpx
 
 from data.mock_identities import (
     ALICE_CONTEXT,
@@ -25,61 +28,22 @@ from tools.tickets import (
     search_tickets,
     update_ticket_status,
 )
-from utils.auth import (
-    decode_raw_jwt_claims,
-    generate_approval_token,
-    generate_jwt,
-    make_auth_context,
-    update_live_user_role,
-    verify_jwt,
-)
+from utils.auth import make_auth_context
+
+_TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
 
 
-class TestContractV23IdentitiesAndJWT(unittest.TestCase):
+def _auth_settings() -> MagicMock:
+    return MagicMock(ALLOW_META_CONTEXT=True, INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY)
+
+
+class TestContractV23Identities(unittest.TestCase):
     def test_deterministic_identities(self):
         self.assertEqual(CHARLIE_CONTEXT["user_id"], "ccccccc1-1111-1111-1111-111111111111")
         self.assertEqual(CHARLIE_CONTEXT["customer_id"], "ccccccc2-2222-2222-2222-222222222222")
         self.assertIsNone(ALICE_CONTEXT["customer_id"])
         self.assertIsNone(BOB_CONTEXT["customer_id"])
         self.assertIsNone(DAVE_CONTEXT["customer_id"])
-
-    def test_jwt_claims_and_pinned_hs256(self):
-        token = generate_jwt(CHARLIE_CONTEXT)
-        verified = verify_jwt(token)
-        self.assertEqual(verified["user_id"], CHARLIE_CONTEXT["user_id"])
-        self.assertEqual(verified["customer_id"], CHARLIE_CONTEXT["customer_id"])
-        self.assertEqual(verified["org_id"], CHARLIE_CONTEXT["org_id"])
-        self.assertEqual(verified["role"], "End_Customer")
-
-    def test_lean_token_claims_structure(self):
-        """Verify token is lean: role, org_id, and permissions are NOT baked into JWT (Section 2.B)."""
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        raw_claims = decode_raw_jwt_claims(token)
-        self.assertEqual(raw_claims["sub"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(raw_claims["user_id"], ALICE_CONTEXT["user_id"])
-        self.assertIn("exp", raw_claims)
-        self.assertEqual(raw_claims["iss"], "support-ai-backend")
-        self.assertEqual(raw_claims["aud"], "support-ai-services")
-        self.assertNotIn("role", raw_claims)
-        self.assertNotIn("org_id", raw_claims)
-        self.assertNotIn("permissions", raw_claims)
-
-    def test_dynamic_live_resolution_and_instant_revocation(self):
-        """Verify dynamic resolution and instant permission revocation (Section 2.B & 2.D)."""
-        alice_uuid = ALICE_CONTEXT["user_id"]
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-
-        verified = verify_jwt(token)
-        self.assertEqual(verified["role"], "Org_Admin")
-        self.assertIn("*", verified["permissions"])
-
-        try:
-            update_live_user_role(alice_uuid, new_role="Auditor", new_permissions=["tickets:read"])
-            updated_verified = verify_jwt(token)
-            self.assertEqual(updated_verified["role"], "Auditor")
-            self.assertEqual(updated_verified["permissions"], ["tickets:read"])
-        finally:
-            update_live_user_role(alice_uuid, new_role="Org_Admin", new_permissions=["*"])
 
 
 class TestContractV23HealthProbe(unittest.IsolatedAsyncioTestCase):
@@ -101,14 +65,14 @@ class TestContractV23Tool1GetTicketDetails(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.dave_tok = generate_jwt(DAVE_CONTEXT, lean=True)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
-        self.dave_ctx = make_auth_context(self.dave_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.dave_ctx = make_auth_context(context=DAVE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_charlie_views_own_ticket(self):
@@ -137,12 +101,13 @@ class TestContractV23Tool2SearchTickets(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_substring_search_matching(self):
@@ -160,12 +125,13 @@ class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_customer_creation_auto_binds_customer_id(self):
@@ -207,22 +173,29 @@ class TestContractV23Tool4UpdateTicketStatus(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, self.state = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
-    async def test_staff_follows_valid_lifecycle(self):
+    async def test_staff_follows_valid_lifecycle_with_resolution(self):
         res1 = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=self.bob_ctx)
         self.assertTrue(res1.get("success"))
         self.assertEqual(res1["data"]["status"], "in_progress")
 
-        res2 = await update_ticket_status(CHARLIE_TICKET_ID, "resolved", ctx=self.bob_ctx)
+        res2 = await update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "resolved",
+            resolution="Root cause fixed and verified.",
+            ctx=self.bob_ctx,
+        )
         self.assertTrue(res2.get("success"))
         self.assertEqual(res2["data"]["status"], "resolved")
+        self.assertEqual(res2["data"]["resolution"], "Root cause fixed and verified.")
 
     async def test_invalid_lifecycle_transition_returns_conflict(self):
         self.state.tickets[OTHER_ORG_A_TICKET_ID]["status"] = "closed"
@@ -247,12 +220,13 @@ class TestContractV23Tool5AddInternalNote(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.charlie_tok = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        self.bob_ctx = make_auth_context(self.bob_tok)
-        self.charlie_ctx = make_auth_context(self.charlie_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_customer_forbidden(self):
@@ -276,12 +250,14 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         factory, _ = build_mock_db()
         DatabaseManager.set_connection_factory(factory)
-        self.alice_tok = generate_jwt(ALICE_CONTEXT, lean=True)
-        self.bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-        self.alice_ctx = make_auth_context(self.alice_tok)
-        self.bob_ctx = make_auth_context(self.bob_tok)
+        self._auth_patch = patch("utils.auth.settings", _auth_settings())
+        self._auth_patch.start()
+        self.alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.bob_ctx = make_auth_context(context=BOB_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        self.charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
 
     def tearDown(self) -> None:
+        self._auth_patch.stop()
         DatabaseManager.set_connection_factory(None)
 
     async def test_customer_forbidden_on_refund(self):
@@ -290,7 +266,7 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
             amount="50.00",
             reason="Customer request",
             idempotency_key="idemp_charlie_refund",
-            ctx=make_auth_context(generate_jwt(CHARLIE_CONTEXT, lean=True)),
+            ctx=self.charlie_ctx,
         )
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "FORBIDDEN")
@@ -307,52 +283,78 @@ class TestContractV23Tool6IssueRefund(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.get("success"))
         self.assertEqual(res["error"]["code"], "REQUIRES_APPROVAL")
 
-    async def test_high_value_refund_with_valid_token_and_single_use(self):
-        amount = 150.00
-        org_id = ALICE_CONTEXT["org_id"]
-        token = generate_approval_token(CHARLIE_INVOICE_ID, amount, org_id, approver_id=ALICE_CONTEXT["user_id"])
+    async def test_high_value_refund_with_valid_token_and_backend_error_forwarding(self):
+        consumed_tokens: set[str] = set()
 
-        res1 = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount=amount,
-            reason="Customer overcharge",
-            idempotency_key="idemp_single_use_first",
-            approval_token=token,
-            ctx=self.alice_ctx,
-        )
-        self.assertTrue(res1.get("success"))
-        self.assertEqual(res1["data"]["status"], "partially_refunded")
-        self.assertEqual(res1["data"]["refunded_amount"], "150.00")
+        def backend_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if body["amount"] == "999.00":
+                return httpx.Response(
+                    400,
+                    json={"detail": {"code": "EXCEEDS_BALANCE", "message": "Exceeds remaining balance"}},
+                )
+            tok = body.get("approval_token")
+            if tok in consumed_tokens:
+                return httpx.Response(403, json={"detail": "Approval token has already been consumed."})
+            if tok:
+                consumed_tokens.add(tok)
+            return httpx.Response(
+                200,
+                json={
+                    "invoice_id": CHARLIE_INVOICE_ID,
+                    "amount": body["amount"],
+                    "status": "partially_refunded",
+                    "refunded_amount": body["amount"],
+                    "remaining_balance": "350.00",
+                    "idempotency_key": body["idempotency_key"],
+                },
+            )
 
-        res2 = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount=amount,
-            reason="Attempting reuse of consumed token",
-            idempotency_key="idemp_single_use_second",
-            approval_token=token,
-            ctx=self.alice_ctx,
+        real_async_client = httpx.AsyncClient
+        mock_billing_settings = MagicMock(
+            BACKEND_URL="http://backend.local",
+            INTERNAL_SERVICE_KEY=_TEST_SERVICE_KEY,
+            INTERNAL_SERVICE_ID="mcp-service",
+            BACKEND_TIMEOUT=5.0,
         )
-        self.assertFalse(res2.get("success"))
-        self.assertEqual(res2["error"]["code"], "FORBIDDEN")
-        self.assertIn("consumed", res2["error"]["message"])
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
+            "services.billing_client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(backend_handler), **kw),
+        ):
+            res1 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount=150.00,
+                reason="Customer overcharge",
+                idempotency_key="idemp_single_use_first",
+                approval_token="backend-token-1",
+                ctx=self.bob_ctx,
+            )
+            self.assertTrue(res1.get("success"), res1)
+            self.assertEqual(res1["data"]["status"], "partially_refunded")
+            self.assertEqual(res1["data"]["refunded_amount"], "150.00")
 
-    async def test_refund_exceeding_balance_returns_bad_request(self):
-        token = generate_approval_token(
-            CHARLIE_INVOICE_ID,
-            999.00,
-            ALICE_CONTEXT["org_id"],
-            approver_id=ALICE_CONTEXT["user_id"],
-        )
-        res = await issue_refund(
-            invoice_id=CHARLIE_INVOICE_ID,
-            amount="999.00",
-            reason="Too large",
-            idempotency_key="idemp_too_large",
-            approval_token=token,
-            ctx=self.alice_ctx,
-        )
-        self.assertFalse(res.get("success"))
-        self.assertEqual(res["error"]["code"], "BAD_REQUEST")
+            res2 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount=150.00,
+                reason="Attempting reuse of consumed token",
+                idempotency_key="idemp_single_use_second",
+                approval_token="backend-token-1",
+                ctx=self.bob_ctx,
+            )
+            self.assertFalse(res2.get("success"))
+            self.assertEqual(res2["error"]["code"], "FORBIDDEN")
+            self.assertIn("consumed", res2["error"]["message"])
+
+            res3 = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="999.00",
+                reason="Too large",
+                idempotency_key="idemp_too_large",
+                approval_token="backend-token-999",
+                ctx=self.alice_ctx,
+            )
+            self.assertFalse(res3.get("success"))
+            self.assertEqual(res3["error"]["code"], "EXCEEDS_BALANCE")
 
 
 if __name__ == "__main__":

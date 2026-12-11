@@ -1,14 +1,14 @@
 # Multi-Tenant Support AI - MCP Server
 
-A Model Context Protocol (MCP) server built with `FastMCP` (`mcp>=1.3.0`) providing AI agents and MCP Inspectors with **8 canonical business tools + 3 health probes** over **PostgreSQL (`app_user` + `FORCE ROW LEVEL SECURITY`)**, conforming to **Team Contract v4.1** ([CONTRACTS.md](CONTRACTS.md)).
+A Model Context Protocol (MCP) server built with `FastMCP` (`mcp>=1.3.0`) providing AI agents and MCP Inspectors with **8 canonical business tools + 3 health probes**, conforming to **Team Contract v4.1** ([CONTRACTS.md](CONTRACTS.md)).
 
 ## Key Architecture Highlights (`v4.1`)
 
-- **Pooled Direct PostgreSQL (`db/connection.py`):** Uses `psycopg_pool.AsyncConnectionPool` bounded to `DB_POOL_MIN_SIZE=1` and `DB_POOL_SIZE=5` (AWS RDS connection budget), prewarmed/closed cleanly around the server loop ([server.py](server.py)), executing transaction-local `SELECT set_config('app.current_org_id', %s, true)` as non-superuser `app_user`.
-- **Zero-JWT `v4.1` Meta `context` + JWT Compatibility (`utils/auth.py`, `utils/rbac.py`):** Accepts pre-resolved caller context out-of-band via MCP `_meta["context"]` or HTTP `X-User-Context` (optionally gated by `INTERNAL_SERVICE_KEY`) with zero extra DB auth queries, while preserving Lean HS256 JWT verification (`Authorization: Bearer <jwt>`) for Inspector and legacy orchestrator callers.
-- **Prompt-Injection Hardening & Python RBAC:** Auth fields never appear in LLM tool schemas; `@require_permissions` strips injected identity kwargs (`org_id`, `user_id`, `tenant_id`, `user_context`, `context`, `caller_context`, `session_token`, `auth_token`, `authorization`) and enforces canonical permissions + `customer_id` ownership in Python before any SQL executes.
-- **Operation-Level Idempotency (`audit_logs` + `pg_advisory_xact_lock`):** `create_ticket`, `update_ticket_status`, `add_internal_note`, and `add_ticket_message` accept `idempotency_key` (as tool argument or via MCP `_meta["idempotency_key"]` / HTTP `Idempotency-Key`) for safe retry replay.
-- **Hybrid Financial Authority (`issue_refund`):** Delegates refunds to `support_ai-backend` (`POST /api/v1/internal/invoices/{id}/refund` or `/api/v1/invoices/{id}/refund`) when `BACKEND_URL` is configured (`REFUND_EXECUTION_MODE=auto|backend`), or enforces **live** `users.is_active` + `role_permissions` re-checks inside the DB fallback transaction.
+- **Streamable HTTP Default (`/mcp`) with Pre-Init Security (`server.py`):** Defaults to `streamable-http` (`POST`/`GET`/`DELETE /mcp`) with `--transport stdio` preserved for local CLI development. Configures `host`, `port`, and `TransportSecuritySettings` (DNS-rebinding `allowed_hosts`/`allowed_origins`) *before* `FastMCP(...)` instantiation and wraps HTTP endpoints in fail-closed `_ServiceAuthHTTPMiddleware`.
+- **Fail-Closed Service Auth & Zero-JWT Context Propagation (`utils/auth.py`, `utils/rbac.py`):** Backend is the sole user JWT authority; MCP has **zero** `PyJWT` / `JWT_SECRET_KEY` user-token validation paths. Every caller MUST present a matching non-empty `INTERNAL_SERVICE_KEY` (`X-Internal-Service-Key` over HTTP or `meta.internal_service_key` on STDIO; `_meta` can never bypass HTTP header checks) plus pre-resolved `UserContext` (`X-User-Context` or `meta.context`). Missing/empty expected keys reject `401 UNAUTHORIZED`; mismatched keys reject `403 FORBIDDEN`.
+- **Pooled Direct PostgreSQL (`db/connection.py`):** Uses `psycopg_pool.AsyncConnectionPool` bounded to `DB_POOL_MIN_SIZE=1` and `DB_POOL_SIZE=5`, executing transaction-local `SELECT set_config('app.current_org_id', %s, true)` as non-superuser `app_user` (`FORCE ROW LEVEL SECURITY`).
+- **Prompt-Injection Hardening & Python RBAC:** Auth fields never appear in LLM tool schemas; `@require_permissions` strips injected identity/auth kwargs (`org_id`, `user_id`, `tenant_id`, `user_context`, `context`, `caller_context`, `session_token`, `auth_token`, `authorization`, `internal_service_key`, `x_internal_service_key`, `permissions`, `role`, `authorized_kb_tiers`) and enforces canonical permissions + `customer_id` ownership before DB or Backend calls.
+- **Backend-Only Financial Authority (`issue_refund` via `services/billing_client.py`):** Refunds never execute locally in SQL. `issue_refund` delegates strictly to `POST {BACKEND_URL}/api/v1/internal/invoices/{invoice_id}/refund` using Backend `0f5dc1e` timestamped HMAC-SHA256 headers (`X-Service-Id`, `X-Timestamp`, `X-Service-Signature`), enforces `idempotency_key` (arg or out-of-band `_REQUEST_IDEMPOTENCY_KEY` via `Idempotency-Key` / `_meta.idempotency_key`, min 8 chars), returns `REQUIRES_APPROVAL` for `> $100.00` without `approval_token` (or forwards `approval_token` to Backend), and returns `SERVICE_UNAVAILABLE` if Backend is unconfigured or unreachable.
 
 ---
 
@@ -16,43 +16,45 @@ A Model Context Protocol (MCP) server built with `FastMCP` (`mcp>=1.3.0`) provid
 
 ```text
 mcp-server/
-├── CHANGELOG.md           # Release history (including v4.1.0 milestones)
+├── CHANGELOG.md           # Release history (including v4.1.0 security & contract hardening)
 ├── CONTRACTS.md           # Team Contract v4.1 Locked specification
-├── DEVELOPER_NOTES.md     # Deep technical & architectural developer notes
-├── MCP_TOOLS_CATALOG.md   # Detailed MCP tools, RBAC & SQL catalog
-├── config.py              # Central environment settings & pool/backend toggles
-├── server.py              # FastMCP server entrypoint (stdio / streamable-http / sse)
+├── DEVELOPER_NOTES.md     # Technical & architectural developer notes
+├── MCP_TOOLS_CATALOG.md   # Detailed MCP tools, RBAC & SQL/HTTP catalog
+├── pyproject.toml         # PEP 621 dependencies (psycopg, psycopg-pool, mcp, httpx) & pytest config
+├── uv.lock                # Locked reproducible dependency graph
+├── config.py              # Central environment settings & fail-closed INTERNAL_SERVICE_KEY helper
+├── server.py              # FastMCP entrypoint (streamable-http /mcp default, --transport stdio)
 ├── db/
 │   ├── connection.py      # AsyncConnectionPool, build_conninfo, RLS session & readiness
-│   └── ticket_repository.py # Parameterized PostgreSQL queries + advisory idempotency
+│   └── ticket_repository.py # Parameterized PostgreSQL queries + advisory idempotency (tickets/notes/messages)
 ├── services/
-│   ├── billing_client.py  # v4.1 HTTP delegation client for Backend refund authority
-│   └── ticket_service.py  # Domain validation, defense-in-depth RBAC & routing
+│   ├── billing_client.py  # HMAC-SHA256 client delegating refunds strictly to Backend
+│   └── ticket_service.py  # Domain validation, defense-in-depth RBAC & service routing
 ├── tools/
 │   ├── __init__.py        # Tool registration & exports (11 registered tools)
-│   └── tickets.py         # FastMCP tool definitions with clean schemas
+│   └── tickets.py         # FastMCP tool definitions with clean v4.1 schemas
 ├── utils/
-│   ├── auth.py            # v4.1 meta context validation, JWT verification & HMAC tokens
+│   ├── auth.py            # Fail-closed internal service key verification & caller context parsing
 │   ├── rbac.py            # @require_permissions middleware & ContextVar isolation
 │   └── responses.py       # Canonical success_response / error_response envelopes
 ├── data/
 │   └── mock_identities.py # Seeded Alice, Bob, Charlie, Dave, Eve test contexts
 ├── scripts/
-│   └── test_mcp_client.py # End-to-end stdio verification script against live RDS
-└── tests/                 # 119 offline unit & HTTP transport tests (tests/mock_db.py)
+│   └── test_mcp_client.py # End-to-end stdio smoke script against configured PostgreSQL
+└── tests/                 # Offline unit, security & HTTP transport tests (tests/mock_db.py)
 ```
 
 ---
 
 ## Getting Started
 
-### 1. Install Dependencies
+### 1. Install Dependencies (`uv` / `pyproject.toml`)
 
 ```bash
+uv sync --locked
+# Or using pip into .venv:
 python -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
-# Or with uv:
-uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 ### 2. Configure Environment & AWS RDS SSL Cert
@@ -62,39 +64,42 @@ cp .env.example .env
 curl -o global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 ```
 
-Configure `.env` with non-superuser `app_user` (never `postgres` in runtime):
+Configure `.env` with non-superuser `app_user` (never `postgres` in runtime) and a strong shared `INTERNAL_SERVICE_KEY`:
 
 ```env
+ENVIRONMENT=development
 DATABASE_URL=postgresql://app_user:<PASSWORD>@<RDS_HOST>:5432/support_ai_db?sslmode=verify-full&sslrootcert=./global-bundle.pem
 DB_CONNECT_TIMEOUT=10.0
 DB_POOL_MIN_SIZE=1
 DB_POOL_SIZE=5
 
-VERIFY_TOKEN_MODE=database
 REQUIRE_AUTH_CONTEXT=true
 ALLOW_META_CONTEXT=true
-INTERNAL_SERVICE_KEY=
+INTERNAL_SERVICE_KEY=CHANGE_ME_MIN_32_CHARS
+INTERNAL_SERVICE_ID=mcp-service
 
-BACKEND_URL=
+BACKEND_URL=http://localhost:8000
 BACKEND_TIMEOUT=15.0
-REFUND_EXECUTION_MODE=auto
+
+MCP_TRANSPORT=streamable-http
+MCP_HOST=127.0.0.1
+MCP_PORT=8001
 ```
 
 ---
 
 ## Running the MCP Server & Testing with Inspector
 
-### Stdio Transport (Default for Orchestrators)
+### Streamable HTTP Transport (Production Default at `/mcp`)
 ```bash
-./.venv/bin/python server.py
+uv run --no-sync python server.py --host 127.0.0.1 --port 8001
+# Or explicit container/LAN binding with custom allowlisted hosts:
+MCP_ALLOWED_HOSTS="localhost:*,127.0.0.1:*,mcp-server:*" ./.venv/bin/python server.py --host 0.0.0.0 --port 8001
 ```
 
-### Streamable HTTP Transport (for MCPJam Inspector / ModelContextProtocol Inspector)
-```bash
-./.venv/bin/python server.py --transport streamable-http --host 127.0.0.1 --port 8001
-```
-
-Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprotocol/inspector`) to `http://127.0.0.1:8001/mcp` and pass **`X-User-Context`** as a custom HTTP header:
+Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprotocol/inspector`) to `http://127.0.0.1:8001/mcp` and pass **both** custom HTTP headers:
+- `X-Internal-Service-Key`: `<same secret as INTERNAL_SERVICE_KEY>`
+- `X-User-Context`: one of the JSON caller contexts below:
 
 - **Charlie (`End_Customer`, Org A):**
   ```json
@@ -109,6 +114,11 @@ Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprot
   {"user_id":"aaaaaaa1-1111-1111-1111-111111111111","org_id":"11111111-1111-1111-1111-111111111111","customer_id":null,"role":"Org_Admin","permissions":["*"]}
   ```
 
+### Local STDIO Mode (Explicit Local Dev Option)
+```bash
+./.venv/bin/python server.py --transport stdio
+```
+
 ---
 
 ## Registered MCP Tools (11 Total)
@@ -116,13 +126,13 @@ Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprot
 | Tool | Type | Required Permission (`any`) | Behavior & Scope |
 |---|---|---|---|
 | `get_ticket_details` | Read | `ticket.read:org` \| `ticket.read:own` | Returns ticket fields + chronological public `messages` (`ticket_notes` excluded). |
-| `search_tickets` | Read | `ticket.read:org` \| `ticket.read:own` | Case-insensitive `ILIKE` search with `status`, `priority`, `category`, pagination. |
-| `create_ticket` | Write | `ticket.write:org` \| `ticket.write:own` | Staff requires org `customer_id`; customer auto-binds self. Supports `idempotency_key`. |
-| `update_ticket_status` | Write | `ticket.status:update` \| `ticket.read:own` \| `ticket.write:own` | Staff state machine (`CONFLICT` on invalid); customer may only close own `resolved` ticket. Supports `idempotency_key`. |
+| `search_tickets` | Read | `ticket.read:org` \| `ticket.read:own` | Case-insensitive `ILIKE` search returning `list[dict]` in `data` (`status`, `priority`, `category`, pagination). |
+| `create_ticket` | Write | `ticket.write:org` \| `ticket.write:own` | Staff escalation requires valid org `customer_id`; customer auto-binds self. Supports `idempotency_key`. |
+| `update_ticket_status` | Write | `ticket.status:update` \| `ticket.read:own` \| `ticket.write:own` | Accepts standardized `resolution` field; staff state machine (`CONFLICT` on invalid); customer may only close own `resolved` ticket. Supports `idempotency_key`. |
 | `get_internal_notes` | Read | `ticket.note:read` | Staff-only private notes ordered by `created_at ASC` (`End_Customer` -> `403`). |
 | `add_internal_note` | Write | `ticket.note:write` | Inserts staff whisper with `author_id = user_id`. Supports `idempotency_key`. |
 | `add_ticket_message` | Write | `ticket.write:org` \| `ticket.write:own` | Posts public dialogue (`customer`, `support_agent`, `ai_agent`, `system`). Updates `first_response_at` on staff/AI reply. Supports `idempotency_key`. |
-| `issue_refund` | Write | `refund.issue` | Delegates to `support_ai-backend` when `BACKEND_URL` is configured, else re-checks live DB `is_active` & `refund.issue`; requires HITL (`> $100`). |
+| `issue_refund` | Write | `refund.issue` | Strictly delegates via HMAC-SHA256 `POST /api/v1/internal/invoices/{id}/refund` on Backend (zero SQL fallback); requires `idempotency_key` (`>= 8` chars or `_REQUEST_IDEMPOTENCY_KEY`) and HITL `approval_token` for `> $100`. |
 | `check_health` | Probe | None | Dependency probe returning `status`, `database`, and `version` (`"4.1.0"`). |
 | `check_liveness` | Probe | None | Process liveness probe (`{"status": "alive"}`). |
 | `check_readiness` | Probe | None | Verifies direct PostgreSQL pool connectivity (`SELECT 1`). |
@@ -132,9 +142,9 @@ Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprot
 ## Verification
 
 ```bash
-# Offline unit & contract suite (119 tests, mocked PG pool & HTTP transport)
-./.venv/bin/python -m unittest discover -v tests
+# Offline unit, security & HTTP transport suite (mocked PG pool & Backend transport)
+uv run --no-sync python -m pytest -v
 
-# Live end-to-end stdio verification against configured PostgreSQL/RDS
-./.venv/bin/python scripts/test_mcp_client.py
+# Live end-to-end stdio smoke check against configured PostgreSQL/RDS
+uv run --no-sync python scripts/test_mcp_client.py
 ```

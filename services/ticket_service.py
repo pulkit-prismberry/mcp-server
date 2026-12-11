@@ -1,20 +1,17 @@
-"""Service layer executing all canonical MCP tools directly against PostgreSQL."""
+"""Service layer executing ticket MCP tools in PostgreSQL and refunds exclusively via Backend."""
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Optional
 
-from config import settings
 from db.connection import DatabaseManager
 from db.ticket_repository import TicketRepository
 from services.billing_client import execute_refund_on_backend
 from utils.auth import (
     AuthVerificationError,
-    get_request_bearer_token,
     get_request_idempotency_key,
     has_permission,
-    normalize_bearer_token,
     resolve_verified_user_context_async,
 )
 from utils.rbac import enforce_permissions
@@ -32,18 +29,21 @@ VALID_SENDER_TYPES = {"customer", "support_agent", "ai_agent", "system"}
 def _resolve_idempotency_key(idempotency_key: Optional[str]) -> Optional[str]:
     if isinstance(idempotency_key, str) and idempotency_key.strip():
         return idempotency_key.strip()
-    return get_request_idempotency_key()
+    out_of_band = get_request_idempotency_key()
+    if isinstance(out_of_band, str) and out_of_band.strip():
+        return out_of_band.strip()
+    return None
 
 
 async def _resolve_caller(
     user_context: Optional[Any],
-    session_token: Optional[str] = None,
+    internal_service_key: Optional[str] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Resolve and verify caller identity & permissions for direct database execution."""
+    """Resolve and verify internal service auth + propagated caller context."""
     try:
         ctx = await resolve_verified_user_context_async(
             user_context=user_context,
-            session_token=session_token,
+            internal_service_key=internal_service_key,
         )
     except AuthVerificationError as exc:
         return None, error_response(exc.code, exc.message)
@@ -52,7 +52,7 @@ async def _resolve_caller(
 
 
 class TicketService:
-    """Async service enforcing domain validation & RBAC before direct PostgreSQL queries."""
+    """Async service enforcing domain validation & RBAC before DB or Backend execution."""
 
     # -----------------------------------------------------------------------
     # Tool 1: get_ticket_details
@@ -63,10 +63,10 @@ class TicketService:
         cls,
         ticket_id: Any,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Retrieve ticket details directly from PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -99,10 +99,10 @@ class TicketService:
         limit: int = 10,
         offset: int = 0,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Search tickets directly in PostgreSQL using ILIKE and RBAC scoping."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -138,10 +138,10 @@ class TicketService:
         product_name: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create a new support ticket directly in PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -196,13 +196,13 @@ class TicketService:
         cls,
         ticket_id: Any,
         status: str,
-        reason: Optional[str] = None,
+        resolution: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Update ticket lifecycle status directly in PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -236,12 +236,12 @@ class TicketService:
         if not tid:
             return error_response("VALIDATION_ERROR", "Ticket ID is required.")
 
-        resolution = str(reason).strip() if reason is not None and str(reason).strip() else None
+        clean_resolution = str(resolution).strip() if resolution is not None and str(resolution).strip() else None
 
         return await TicketRepository.update_ticket_status(
             tid,
             target_status=norm_status,
-            resolution=resolution,
+            resolution=clean_resolution,
             org_id=ctx["org_id"],
             can_update_status=can_update_status,
             caller_customer_id=ctx.get("customer_id"),
@@ -260,10 +260,10 @@ class TicketService:
         limit: int = 50,
         offset: int = 0,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Retrieve staff-only internal notes for a ticket directly from PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -298,10 +298,10 @@ class TicketService:
         note: str,
         idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Add staff-only internal note directly in PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -342,10 +342,10 @@ class TicketService:
         sender_type: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Post a public ticket dialogue message directly in PostgreSQL."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -397,7 +397,7 @@ class TicketService:
         )
 
     # -----------------------------------------------------------------------
-    # Tool 6: issue_refund
+    # Tool 8: issue_refund (strictly delegated to Backend financial authority)
     # -----------------------------------------------------------------------
 
     @classmethod
@@ -406,13 +406,13 @@ class TicketService:
         invoice_id: str,
         amount: Any,
         reason: str,
-        idempotency_key: str,
+        idempotency_key: Optional[str] = None,
         approval_token: Optional[str] = None,
         user_context: Optional[Any] = None,
-        session_token: Optional[str] = None,
+        internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Execute refund via support_ai-backend when configured, or live-verified DB fallback."""
-        ctx, auth_err = await _resolve_caller(user_context, session_token)
+        """Delegate refund authorization and ledger mutation exclusively to Backend."""
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
 
@@ -440,37 +440,18 @@ class TicketService:
         if len(clean_reason) < 3:
             return error_response("VALIDATION_ERROR", "Refund reason must be at least 3 characters.")
 
-        clean_idemp = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
-        if not clean_idemp:
-            return error_response("VALIDATION_ERROR", "idempotency_key is required.")
+        resolved_idemp = _resolve_idempotency_key(idempotency_key)
+        clean_idemp = resolved_idemp.strip() if isinstance(resolved_idemp, str) else ""
+        if len(clean_idemp) < 8:
+            return error_response(
+                "VALIDATION_ERROR",
+                "idempotency_key must be at least 8 characters (via parameter, Idempotency-Key header, or _meta).",
+            )
 
         clean_token = str(approval_token).strip() if approval_token and str(approval_token).strip() else None
 
-        raw_mode = getattr(settings, "REFUND_EXECUTION_MODE", "auto")
-        mode = raw_mode.strip().lower() if isinstance(raw_mode, str) and raw_mode.strip() else "auto"
-        if mode not in ("auto", "backend", "database"):
-            mode = "auto"
-
-        raw_backend_url = getattr(settings, "BACKEND_URL", "")
-        backend_url = raw_backend_url.strip().rstrip("/") if isinstance(raw_backend_url, str) and raw_backend_url.strip() else ""
-
-        use_backend = (mode == "backend") or (mode == "auto" and bool(backend_url))
-        if use_backend:
-            bearer_token = normalize_bearer_token(session_token) or get_request_bearer_token()
-            return await execute_refund_on_backend(
-                invoice_id=inv_id,
-                amount=dec_amount,
-                reason=clean_reason,
-                idempotency_key=clean_idemp,
-                approval_token=clean_token,
-                org_id=ctx["org_id"],
-                actor_id=ctx["user_id"],
-                bearer_token=bearer_token,
-                backend_url=backend_url or None,
-            )
-
-        return await TicketRepository.issue_refund(
-            inv_id,
+        return await execute_refund_on_backend(
+            invoice_id=inv_id,
             amount=dec_amount,
             reason=clean_reason,
             idempotency_key=clean_idemp,

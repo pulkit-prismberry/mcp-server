@@ -1,6 +1,6 @@
 # =========================================================
 # Multi-stage Dockerfile for Multi-Tenant Support AI MCP Server
-# Queries PostgreSQL directly (AWS RDS / Neon / Local) with strict RLS & RBAC
+# Streamable HTTP (/mcp) default + direct PostgreSQL RLS & Backend-only refunds
 # =========================================================
 
 # Stage 1: Build virtual environment with dependencies
@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN python -m venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
-COPY requirements.txt .
+COPY pyproject.toml uv.lock* requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
@@ -26,7 +26,11 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH="/app" \
-    PATH="/app/.venv/bin:$PATH"
+    PATH="/app/.venv/bin:$PATH" \
+    ENVIRONMENT="production" \
+    MCP_TRANSPORT="streamable-http" \
+    MCP_HOST="0.0.0.0" \
+    MCP_PORT="8001"
 
 # Install runtime libpq for psycopg direct PostgreSQL connections and run as non-root user
 RUN apt-get update && \
@@ -48,5 +52,7 @@ COPY --chown=appuser:appgroup tools /app/tools
 COPY --chown=appuser:appgroup utils /app/utils
 
 USER appuser
+
+EXPOSE 8001
 
 CMD ["python", "server.py"]

@@ -1,12 +1,16 @@
-"""Unit tests for direct PostgreSQL token resolution, strict enforcement, and Context injection."""
-import os
+"""Unit & HTTP ASGI tests for fail-closed service authentication, zero-JWT v4.1 propagation, and Streamable HTTP startup."""
+import asyncio
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
+
 import httpx
 
-from data.mock_identities import ALICE_CONTEXT, BOB_CONTEXT, CHARLIE_CONTEXT
-from db.connection import DatabaseManager, DatabaseUnavailableError
+import config
+from data.mock_identities import ALICE_CONTEXT, CHARLIE_CONTEXT
+from db.connection import DatabaseManager
+from server import build_transport_security_settings, create_http_app, create_mcp_server
 from tests.mock_db import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, build_mock_db
 from tools.tickets import (
     add_internal_note,
@@ -18,125 +22,23 @@ from tools.tickets import (
 )
 from utils.auth import (
     AuthVerificationError,
-    extract_token_from_mcp_context,
-    generate_jwt,
-    get_user_cache_key,
+    extract_context_from_mcp_context,
+    extract_idempotency_key_from_mcp_context,
+    extract_internal_service_key_from_mcp_context,
     make_auth_context,
-    resolve_auth_me,
-    verify_session_token,
-    verify_token_via_database,
-    verify_token_via_database_async,
+    resolve_verified_user_context_async,
+    verify_internal_service_key,
 )
 
-
-class TestMCP21VerifyTokenStep1(unittest.IsolatedAsyncioTestCase):
-    """Tests for verify_token_via_database and verify_session_token."""
-
-    def setUp(self) -> None:
-        factory, self.db_state = build_mock_db()
-        DatabaseManager.set_connection_factory(factory)
-
-    def tearDown(self) -> None:
-        DatabaseManager.set_connection_factory(None)
-
-    def test_verify_session_token_local_valid_lean_jwt(self):
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        ctx = verify_session_token(f"Bearer {token}", mode="local")
-        self.assertEqual(ctx["user_id"], ALICE_CONTEXT["user_id"])
-        self.assertEqual(ctx["org_id"], ALICE_CONTEXT["org_id"])
-        self.assertEqual(ctx["role"], "Org_Admin")
-
-    def test_verify_session_token_rejects_empty_or_invalid(self):
-        with self.assertRaises(AuthVerificationError) as err_empty:
-            verify_session_token("", mode="local")
-        self.assertEqual(err_empty.exception.code, "UNAUTHORIZED")
-
-        with self.assertRaises(AuthVerificationError) as err_bad:
-            verify_session_token("Bearer invalid.jwt.token", mode="local")
-        self.assertEqual(err_bad.exception.code, "UNAUTHORIZED")
-
-    def test_verify_session_token_rejects_expired(self):
-        expired_token = generate_jwt(CHARLIE_CONTEXT, exp_seconds=-10, lean=True)
-        with self.assertRaises(AuthVerificationError) as err:
-            verify_session_token(expired_token, mode="local")
-        self.assertIn("expired", err.exception.message.lower())
-
-    @patch("utils.auth.get_live_user_context")
-    def test_verify_session_token_rejects_disabled_user(self, mock_live_ctx):
-        disabled = dict(ALICE_CONTEXT)
-        disabled["is_active"] = False
-        mock_live_ctx.return_value = disabled
-
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        with self.assertRaises(AuthVerificationError) as err:
-            verify_session_token(token, mode="local")
-        self.assertIn("disabled", err.exception.message.lower())
-
-    async def test_verify_token_via_database_success_resolves_rls_role_permissions(self):
-        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        ctx = await verify_token_via_database_async(f"Bearer {token}")
-
-        self.assertEqual(ctx["id"], CHARLIE_CONTEXT["user_id"])
-        self.assertEqual(ctx["user_id"], CHARLIE_CONTEXT["user_id"])
-        self.assertEqual(ctx["org_id"], CHARLIE_CONTEXT["org_id"])
-        self.assertEqual(ctx["role"], "End_Customer")
-        self.assertEqual(ctx["customer_id"], CHARLIE_CONTEXT["customer_id"])
-        self.assertIn("ticket.read:own", ctx["permissions"])
-        self.assertIn(CHARLIE_CONTEXT["org_id"], self.db_state.rls_org_history)
-
-    async def test_verify_token_via_database_rejects_disabled_db_user(self):
-        self.db_state.users[CHARLIE_CONTEXT["user_id"]]["is_active"] = False
-        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-
-        with self.assertRaises(AuthVerificationError) as err:
-            await verify_token_via_database_async(token)
-        self.assertEqual(err.exception.code, "UNAUTHORIZED")
-        self.assertIn("disabled", err.exception.message.lower())
-
-    async def test_verify_token_via_database_rejects_unknown_db_user(self):
-        ghost = dict(ALICE_CONTEXT, user_id="99999999-9999-9999-9999-999999999999")
-        token = generate_jwt(ghost, lean=True)
-
-        with self.assertRaises(AuthVerificationError) as err:
-            await verify_token_via_database_async(token)
-        self.assertEqual(err.exception.code, "UNAUTHORIZED")
-
-    async def test_verify_token_via_database_unreachable_raises_503(self):
-        def failing_factory():
-            raise DatabaseUnavailableError("Database connection failed: Connection refused")
-
-        DatabaseManager.set_connection_factory(failing_factory)
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        with self.assertRaises(AuthVerificationError) as err:
-            await verify_token_via_database_async(token)
-        self.assertEqual(err.exception.code, "SERVICE_UNAVAILABLE")
-
-    def test_verify_token_via_database_sync_wrapper(self):
-        token = generate_jwt(ALICE_CONTEXT, lean=True)
-        expected = dict(ALICE_CONTEXT, id=ALICE_CONTEXT["user_id"])
-
-        def fake_run(coro):
-            coro.close()
-            return expected
-
-        with patch("utils.auth.asyncio.run", side_effect=fake_run):
-            ctx = verify_token_via_database(token)
-        self.assertEqual(ctx["user_id"], ALICE_CONTEXT["user_id"])
-
-    def test_user_cache_key_format_and_resolve_auth_me_schema(self):
-        cache_key = get_user_cache_key(ALICE_CONTEXT["user_id"])
-        self.assertEqual(cache_key, f"cache:user:{ALICE_CONTEXT['user_id']}")
-        self.assertNotEqual(cache_key, f"user:{ALICE_CONTEXT['user_id']}:context")
-
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
-            status_code, me_data = resolve_auth_me("bob")
-        self.assertEqual(status_code, 200)
-        self.assertEqual(me_data["id"], BOB_CONTEXT["user_id"])
-        self.assertEqual(me_data["user_id"], BOB_CONTEXT["user_id"])
+_TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
 
 
-class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
-    """Tests for Step 2: Every canonical MCP tool requires verified session context."""
+def _auth_settings(key: str = _TEST_SERVICE_KEY, *, allow_meta: bool = True) -> MagicMock:
+    return MagicMock(ALLOW_META_CONTEXT=allow_meta, INTERNAL_SERVICE_KEY=key)
+
+
+class TestFailClosedServiceAuthentication(unittest.IsolatedAsyncioTestCase):
+    """Verify Audit 1.1 & 1.2: fail-closed service auth and complete removal of user JWT authority."""
 
     def setUp(self) -> None:
         factory, self.db_state = build_mock_db()
@@ -145,78 +47,161 @@ class TestMCP21ToolEnforcementStep2(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         DatabaseManager.set_connection_factory(None)
 
-    async def test_all_6_tools_reject_missing_auth_with_401(self):
-        calls = [
-            await get_ticket_details(CHARLIE_TICKET_ID),
-            await search_tickets(query="renewal"),
-            await create_ticket(title="No Auth Ticket", description="Should fail with 401."),
-            await update_ticket_status(CHARLIE_TICKET_ID, "in_progress"),
-            await add_internal_note(CHARLIE_TICKET_ID, "No auth note"),
-            await issue_refund(CHARLIE_INVOICE_ID, "10.00", "No auth refund", "idemp_no_auth"),
-        ]
+    def test_default_transport_is_streamable_http_and_prod_requires_service_key(self):
+        self.assertEqual(config.Settings().MCP_TRANSPORT, "streamable-http")
+        with patch.object(config, "settings", MagicMock(INTERNAL_SERVICE_KEY="")):
+            with self.assertRaises(RuntimeError):
+                config.require_internal_service_key()
+        with patch.object(config, "settings", MagicMock(INTERNAL_SERVICE_KEY="secret-xyz")):
+            self.assertEqual(config.require_internal_service_key(), "secret-xyz")
+
+    async def test_empty_expected_service_key_fails_closed(self):
+        forged_admin_ctx = make_auth_context(
+            context=ALICE_CONTEXT,
+            internal_service_key="anything",
+        )
+        with patch("utils.auth.settings", _auth_settings(key="")):
+            with self.assertRaises(AuthVerificationError) as err:
+                verify_internal_service_key("anything")
+            self.assertEqual(err.exception.code, "UNAUTHORIZED")
+
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=forged_admin_ctx)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+
+    async def test_missing_and_wrong_service_key_reject_forged_org_admin(self):
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            missing_ctx = make_auth_context(context=ALICE_CONTEXT)
+            res_missing = await get_ticket_details(CHARLIE_TICKET_ID, ctx=missing_ctx)
+            self.assertFalse(res_missing["success"])
+            self.assertEqual(res_missing["error"]["code"], "UNAUTHORIZED")
+
+            wrong_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key="wrong-key")
+            res_wrong = await get_ticket_details(CHARLIE_TICKET_ID, ctx=wrong_ctx)
+            self.assertFalse(res_wrong["success"])
+            self.assertEqual(res_wrong["error"]["code"], "FORBIDDEN")
+
+            # Valid key with valid context succeeds without touching auth tables
+            valid_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+            res_ok = await get_ticket_details(CHARLIE_TICKET_ID, ctx=valid_ctx)
+            self.assertTrue(res_ok["success"], res_ok)
+
+    async def test_meta_cannot_bypass_http_header_service_auth(self):
+        # HTTP transport present (`request.headers` is `{}` without X-Internal-Service-Key)
+        # even if attacker sneaks valid key + Org_Admin context into _meta.
+        bypass_attempt = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"internal_service_key": _TEST_SERVICE_KEY, "context": ALICE_CONTEXT},
+                request=SimpleNamespace(headers={"X-User-Context": json.dumps(CHARLIE_CONTEXT)}),
+            )
+        )
+        self.assertIsNone(extract_internal_service_key_from_mcp_context(bypass_attempt))
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bypass_attempt)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+
+        # HTTP request with valid X-Internal-Service-Key succeeds cleanly
+        http_ok = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"idempotency_key": "hdr-meta-idemp"},
+                request=SimpleNamespace(
+                    headers={
+                        "X-Internal-Service-Key": _TEST_SERVICE_KEY,
+                        "X-User-Context": json.dumps(CHARLIE_CONTEXT),
+                    }
+                ),
+            )
+        )
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            res_ok = await get_ticket_details(CHARLIE_TICKET_ID, ctx=http_ok)
+            self.assertTrue(res_ok["success"], res_ok)
+            self.assertEqual(res_ok["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+
+    async def test_service_auth_runs_before_context_parsing(self):
+        # Even when user context is malformed JSON, missing/wrong service key fails first
+        bad_json_no_key = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"context": "{not-valid-json"},
+                request=None,
+            )
+        )
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_json_no_key)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+            self.assertIn("Missing internal service key", res["error"]["message"])
+
+        bad_json_wrong_key = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"internal_service_key": "wrong", "context": "{not-valid-json"},
+                request=None,
+            )
+        )
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            res_wrong = await get_ticket_details(CHARLIE_TICKET_ID, ctx=bad_json_wrong_key)
+            self.assertFalse(res_wrong["success"])
+            self.assertEqual(res_wrong["error"]["code"], "FORBIDDEN")
+
+    async def test_raw_bearer_jwt_without_propagated_context_is_rejected(self):
+        jwt_only_ctx = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig"},
+                request=SimpleNamespace(
+                    headers={
+                        "X-Internal-Service-Key": _TEST_SERVICE_KEY,
+                        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.e30.sig",
+                    }
+                ),
+            )
+        )
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=jwt_only_ctx)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+
+        # Direct resolution requires both service key and user_context (no session_token arg)
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            resolved = await resolve_verified_user_context_async(
+                user_context=CHARLIE_CONTEXT,
+                internal_service_key=_TEST_SERVICE_KEY,
+            )
+            self.assertEqual(resolved["user_id"], CHARLIE_CONTEXT["user_id"])
+
+    async def test_all_tools_reject_missing_service_auth_with_401(self):
+        with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+            calls = [
+                await get_ticket_details(CHARLIE_TICKET_ID),
+                await search_tickets(query="renewal"),
+                await create_ticket(title="No Auth Ticket", description="Should fail with 401."),
+                await update_ticket_status(CHARLIE_TICKET_ID, "in_progress"),
+                await add_internal_note(CHARLIE_TICKET_ID, "No auth note"),
+                await issue_refund(CHARLIE_INVOICE_ID, "10.00", "No auth refund", "idemp_no_auth"),
+            ]
         for res in calls:
             self.assertFalse(res["success"])
             self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
 
-    async def test_invalid_session_token_never_falls_back_to_bob(self):
-        res1 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("invalid.jwt.token"))
-        self.assertFalse(res1["success"])
-        self.assertEqual(res1["error"]["code"], "UNAUTHORIZED")
-
-        res2 = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context("invalid.jwt.token"))
-        self.assertFalse(res2["success"])
-        self.assertEqual(res2["error"]["code"], "UNAUTHORIZED")
-
-    async def test_incomplete_user_context_dict_rejected_with_401(self):
-        res = await get_ticket_details(CHARLIE_TICKET_ID, user_context={"user_id": "u1"})
-        self.assertFalse(res["success"])
-        self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
-
-    async def test_valid_session_token_local_jwt_succeeds(self):
-        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="local", REQUIRE_AUTH_CONTEXT=True)):
-            res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=make_auth_context(token))
-        self.assertTrue(res["success"])
-        self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
-
-    async def test_tool_invocation_resolves_live_db_permissions_on_change(self):
-        bob_tok = generate_jwt(BOB_CONTEXT, lean=True)
-
-        # 1. Revoke refund.issue from Bob's role in DB -> takes effect immediately
-        self.db_state.roles["role-org-a-agent"]["permissions"] = [
-            p for p in self.db_state.roles["role-org-a-agent"]["permissions"] if p != "refund.issue"
-        ]
-        res_denied = await issue_refund(
-            CHARLIE_INVOICE_ID,
-            "25.00",
-            "After DB permission revoke",
-            "idemp-db-perm-before",
-            ctx=make_auth_context(bob_tok),
+    def test_extract_context_and_idempotency_from_headers_and_meta(self):
+        http_ctx = SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={"context": ALICE_CONTEXT, "idempotency_key": "meta-key-001"},
+                request=SimpleNamespace(
+                    headers={
+                        "X-User-Context": json.dumps(CHARLIE_CONTEXT),
+                        "Idempotency-Key": "hdr-key-001",
+                    }
+                ),
+            )
         )
-        self.assertFalse(res_denied["success"])
-        self.assertEqual(res_denied["error"]["code"], "FORBIDDEN")
-
-        # 2. Restore role permission directly in DB -> takes effect immediately on next tool call
-        self.db_state.roles["role-org-a-agent"]["permissions"].append("refund.issue")
-        res_allowed = await issue_refund(
-            CHARLIE_INVOICE_ID,
-            "25.00",
-            "After DB permission grant",
-            "idemp-db-perm-after",
-            ctx=make_auth_context(bob_tok),
-        )
-        self.assertTrue(res_allowed["success"])
-        self.assertEqual(res_allowed["data"]["refunded_amount"], "25.00")
-
-    async def test_database_mode_rejects_user_context_alias_without_token(self):
-        with patch("utils.auth.settings", MagicMock(VERIFY_TOKEN_MODE="database", REQUIRE_AUTH_CONTEXT=True)):
-            res = await get_ticket_details(CHARLIE_TICKET_ID, user_context="alice")
-        self.assertFalse(res["success"])
-        self.assertEqual(res["error"]["code"], "UNAUTHORIZED")
+        # HTTP header takes precedence over _meta
+        extracted = extract_context_from_mcp_context(http_ctx)
+        self.assertEqual(extracted["user_id"], CHARLIE_CONTEXT["user_id"])
+        self.assertEqual(extract_idempotency_key_from_mcp_context(http_ctx), "hdr-key-001")
 
 
-class TestMCP21ContextInjectionStep3(unittest.IsolatedAsyncioTestCase):
-    """Tests for Step 3: Agent session token injection via FastMCP Context / headers / env."""
+class TestStreamableHTTPMiddlewareAndHostSecurity(unittest.IsolatedAsyncioTestCase):
+    """Verify Audit 1.3: /mcp endpoint auth middleware, Host DNS-rebinding security, and lifespan."""
 
     def setUp(self) -> None:
         factory, _ = build_mock_db()
@@ -225,150 +210,142 @@ class TestMCP21ContextInjectionStep3(unittest.IsolatedAsyncioTestCase):
     def tearDown(self) -> None:
         DatabaseManager.set_connection_factory(None)
 
-    async def test_extract_token_from_mcp_meta_dict(self):
-        token = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        mock_ctx = SimpleNamespace(
-            request_context=SimpleNamespace(
-                meta={"authorization": f"Bearer {token}"},
-                request=None,
-            )
+    def test_build_transport_security_settings_configures_custom_hosts_before_init(self):
+        sec = build_transport_security_settings(
+            "0.0.0.0",
+            allowed_hosts_raw="localhost:*,127.0.0.1:*,mcp-server:*",
         )
-        extracted = extract_token_from_mcp_context(mock_ctx)
-        self.assertEqual(extracted, f"Bearer {token}")
+        self.assertTrue(sec.enable_dns_rebinding_protection)
+        self.assertIn("mcp-server:*", sec.allowed_hosts)
+        self.assertIn("mcp-server", sec.allowed_hosts)
+        self.assertIn("0.0.0.0:*", sec.allowed_hosts)
 
-        res = await get_ticket_details(CHARLIE_TICKET_ID, ctx=mock_ctx)
-        self.assertTrue(res["success"])
-        self.assertEqual(res["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+        srv = create_mcp_server(host="0.0.0.0", port=8001, transport_security=sec)
+        self.assertEqual(srv.settings.host, "0.0.0.0")
+        self.assertEqual(srv.settings.streamable_http_path, "/mcp")
+        self.assertEqual(srv.settings.transport_security, sec)
 
-    def test_extract_token_from_http_headers(self):
-        from starlette.datastructures import Headers
-
-        mock_ctx = SimpleNamespace(
-            request_context=SimpleNamespace(
-                meta=None,
-                request=SimpleNamespace(headers={"Authorization": "Bearer http_header_tok"}),
-            )
-        )
-        self.assertEqual(extract_token_from_mcp_context(mock_ctx), "Bearer http_header_tok")
-
-        starlette_ctx = SimpleNamespace(
-            request_context=SimpleNamespace(
-                meta=None,
-                request=SimpleNamespace(headers=Headers({"Authorization": "Bearer starlette_tok"})),
-            )
-        )
-        self.assertEqual(extract_token_from_mcp_context(starlette_ctx), "Bearer starlette_tok")
-
-    async def test_streamable_http_transport_propagates_authorization_header(self):
-        import json
-        from mcp.server.fastmcp import FastMCP
-        from tools import register_tools
-
-        http_mcp = FastMCP("HTTP Header Test", host="127.0.0.1", port=8001)
-        register_tools(http_mcp)
-        asgi_app = http_mcp.streamable_http_app()
-
-        charlie_jwt = generate_jwt(CHARLIE_CONTEXT, lean=True)
-        base_headers = {
+    async def test_http_app_enforces_service_auth_and_host_rebinding(self):
+        srv = create_mcp_server(host="127.0.0.1", port=8001)
+        asgi_app = create_http_app(srv, transport="streamable-http")
+        init_body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "audit-test", "version": "1.0"},
+            },
+        }
+        headers = {
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
         }
 
-        async with http_mcp.session_manager.run():
-            asgi_transport = httpx.ASGITransport(app=asgi_app)
-            async with httpx.AsyncClient(transport=asgi_transport, base_url="http://127.0.0.1:8001") as client:
-                init_resp = await client.post(
-                    "/mcp",
-                    headers={**base_headers, "Authorization": f"Bearer {charlie_jwt}"},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-03-26",
-                            "capabilities": {},
-                            "clientInfo": {"name": "inspector-test", "version": "1.0"},
+        async with srv.session_manager.run():
+            transport = httpx.ASGITransport(app=asgi_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8001") as client:
+                # 1. Missing X-Internal-Service-Key -> 401
+                r_missing = await client.post("/mcp", headers=headers, json=init_body)
+                self.assertEqual(r_missing.status_code, 401)
+                self.assertEqual(r_missing.json()["error"]["code"], "UNAUTHORIZED")
+
+                # 2. Empty server INTERNAL_SERVICE_KEY -> fail-closed 401 even when caller sends a header
+                with patch("server.verify_internal_service_key", side_effect=AuthVerificationError("not configured", "UNAUTHORIZED")):
+                    r_empty_cfg = await client.post(
+                        "/mcp",
+                        headers={**headers, "X-Internal-Service-Key": "any"},
+                        json=init_body,
+                    )
+                    self.assertEqual(r_empty_cfg.status_code, 401)
+
+                with patch("utils.auth.settings", _auth_settings(key=_TEST_SERVICE_KEY)):
+                    # 3. Wrong X-Internal-Service-Key -> 403 FORBIDDEN
+                    r_wrong = await client.post(
+                        "/mcp",
+                        headers={**headers, "X-Internal-Service-Key": "wrong-secret"},
+                        json=init_body,
+                    )
+                    self.assertEqual(r_wrong.status_code, 403)
+                    self.assertEqual(r_wrong.json()["error"]["code"], "FORBIDDEN")
+
+                    # 4. Invalid Host header (DNS rebinding attempt) with valid service key -> 421
+                    r_bad_host = await client.post(
+                        "/mcp",
+                        headers={
+                            **headers,
+                            "Host": "evil.attacker.example:8001",
+                            "X-Internal-Service-Key": _TEST_SERVICE_KEY,
                         },
-                    },
-                )
-                self.assertEqual(init_resp.status_code, 200)
-                sid = init_resp.headers.get("mcp-session-id")
-                self.assertTrue(sid)
+                        json=init_body,
+                    )
+                    self.assertEqual(r_bad_host.status_code, 421)
 
-                await client.post(
-                    "/mcp",
-                    headers={**base_headers, "Authorization": f"Bearer {charlie_jwt}", "mcp-session-id": sid},
-                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                )
+                    # 5. Valid Host + X-Internal-Service-Key + X-User-Context -> full initialize, call, and close
+                    ok_headers = {
+                        **headers,
+                        "X-Internal-Service-Key": _TEST_SERVICE_KEY,
+                        "X-User-Context": json.dumps(CHARLIE_CONTEXT),
+                    }
+                    r_init = await client.post("/mcp", headers=ok_headers, json=init_body)
+                    self.assertEqual(r_init.status_code, 200)
+                    sid = r_init.headers.get("mcp-session-id")
+                    self.assertTrue(sid)
 
-                # With Authorization header -> succeeds
-                ok_resp = await client.post(
-                    "/mcp",
-                    headers={**base_headers, "Authorization": f"Bearer {charlie_jwt}", "mcp-session-id": sid},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": {"name": "get_ticket_details", "arguments": {"ticket_id": CHARLIE_TICKET_ID}},
-                    },
-                )
-                self.assertEqual(ok_resp.status_code, 200)
-                data_lines = [line[6:] for line in ok_resp.text.splitlines() if line.startswith("data: ")]
-                rpc_payload = json.loads(data_lines[-1]) if data_lines else ok_resp.json()
-                tool_result = json.loads(rpc_payload["result"]["content"][0]["text"])
-                self.assertTrue(tool_result["success"], tool_result)
-                self.assertEqual(tool_result["data"]["customer_id"], CHARLIE_CONTEXT["customer_id"])
+                    await client.post(
+                        "/mcp",
+                        headers={**ok_headers, "mcp-session-id": sid},
+                        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    )
+                    r_call = await client.post(
+                        "/mcp",
+                        headers={**ok_headers, "mcp-session-id": sid},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_ticket_details",
+                                "arguments": {"ticket_id": CHARLIE_TICKET_ID},
+                            },
+                        },
+                    )
+                    self.assertEqual(r_call.status_code, 200)
+                    data_lines = [line[6:] for line in r_call.text.splitlines() if line.startswith("data: ")]
+                    rpc_payload = json.loads(data_lines[-1]) if data_lines else r_call.json()
+                    tool_res = json.loads(rpc_payload["result"]["content"][0]["text"])
+                    self.assertTrue(tool_res["success"], tool_res)
+                    self.assertEqual(tool_res["data"]["id"], CHARLIE_TICKET_ID)
 
-                # Without Authorization header -> returns UNAUTHORIZED
-                no_auth_resp = await client.post(
-                    "/mcp",
-                    headers={**base_headers, "mcp-session-id": sid},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {"name": "get_ticket_details", "arguments": {"ticket_id": CHARLIE_TICKET_ID}},
-                    },
-                )
-                self.assertEqual(no_auth_resp.status_code, 200)
-                no_auth_lines = [line[6:] for line in no_auth_resp.text.splitlines() if line.startswith("data: ")]
-                no_auth_rpc = json.loads(no_auth_lines[-1]) if no_auth_lines else no_auth_resp.json()
-                no_auth_tool = json.loads(no_auth_rpc["result"]["content"][0]["text"])
-                self.assertFalse(no_auth_tool["success"])
-                self.assertEqual(no_auth_tool["error"]["code"], "UNAUTHORIZED")
+                    # Session close cleanly
+                    r_del = await client.delete(
+                        "/mcp",
+                        headers={
+                            "X-Internal-Service-Key": _TEST_SERVICE_KEY,
+                            "mcp-session-id": sid,
+                        },
+                    )
+                    self.assertIn(r_del.status_code, (200, 204))
 
-    def test_extract_token_from_env_var(self):
-        with patch.dict(os.environ, {"MCP_SESSION_TOKEN": "Bearer env_sess_tok"}):
-            self.assertIsNone(extract_token_from_mcp_context(None))
+    async def test_http_middleware_forwards_lifespan_events(self):
+        srv = create_mcp_server(host="127.0.0.1", port=8001)
+        asgi_app = create_http_app(srv, transport="streamable-http")
 
-    def test_backend_3part_approval_token_verification_and_replay(self):
-        import hashlib
-        import hmac
-        import time
-        from config import settings
-        from utils.auth import verify_and_consume_approval_token
+        incoming: asyncio.Queue = asyncio.Queue()
+        await incoming.put({"type": "lifespan.startup"})
+        await incoming.put({"type": "lifespan.shutdown"})
+        sent: list[dict] = []
 
-        invoice_id = "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"
-        amount = "250.00"
-        org_id = ALICE_CONTEXT["org_id"]
-        approver_id = ALICE_CONTEXT["user_id"]
-        expires_at = int(time.time()) + 900
+        async def receive():
+            return await incoming.get()
 
-        sign_payload = f"{invoice_id}:{amount}:{org_id}:{approver_id}:{expires_at}"
-        sig = hmac.new(
-            settings.JWT_SECRET_KEY.encode("utf-8"),
-            sign_payload.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        token = f"{expires_at}.{approver_id}.{sig}"
+        async def send(msg: dict):
+            sent.append(msg)
 
-        ok, err = verify_and_consume_approval_token(token, invoice_id, 250.00, org_id)
-        self.assertTrue(ok, err)
-        self.assertIsNone(err)
-
-        ok2, err2 = verify_and_consume_approval_token(token, invoice_id, 250.00, org_id)
-        self.assertFalse(ok2)
-        self.assertIn("consumed", (err2 or "").lower())
+        await asgi_app({"type": "lifespan"}, receive, send)
+        types = [m["type"] for m in sent]
+        self.assertEqual(types, ["lifespan.startup.complete", "lifespan.shutdown.complete"])
 
 
 if __name__ == "__main__":
