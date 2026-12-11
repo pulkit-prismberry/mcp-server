@@ -5,12 +5,16 @@ from decimal import Decimal, InvalidOperation
 import logging
 from typing import Any, Optional
 
+from config import settings
 from db.connection import DatabaseManager
 from db.ticket_repository import TicketRepository
+from services.billing_client import execute_refund_on_backend
 from utils.auth import (
     AuthVerificationError,
+    get_request_bearer_token,
     get_request_idempotency_key,
     has_permission,
+    normalize_bearer_token,
     resolve_verified_user_context_async,
 )
 from utils.rbac import enforce_permissions
@@ -407,7 +411,7 @@ class TicketService:
         user_context: Optional[Any] = None,
         session_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Execute refund atomically in PostgreSQL with SELECT ... FOR UPDATE & audit_logs."""
+        """Execute refund via support_ai-backend when configured, or live-verified DB fallback."""
         ctx, auth_err = await _resolve_caller(user_context, session_token)
         if auth_err:
             return auth_err
@@ -432,13 +436,44 @@ class TicketService:
         except (InvalidOperation, ValueError, TypeError):
             return error_response("VALIDATION_ERROR", "Invalid numeric amount.")
 
+        clean_reason = reason.strip() if isinstance(reason, str) else ""
+        if len(clean_reason) < 3:
+            return error_response("VALIDATION_ERROR", "Refund reason must be at least 3 characters.")
+
+        clean_idemp = idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+        if not clean_idemp:
+            return error_response("VALIDATION_ERROR", "idempotency_key is required.")
+
         clean_token = str(approval_token).strip() if approval_token and str(approval_token).strip() else None
+
+        raw_mode = getattr(settings, "REFUND_EXECUTION_MODE", "auto")
+        mode = raw_mode.strip().lower() if isinstance(raw_mode, str) and raw_mode.strip() else "auto"
+        if mode not in ("auto", "backend", "database"):
+            mode = "auto"
+
+        raw_backend_url = getattr(settings, "BACKEND_URL", "")
+        backend_url = raw_backend_url.strip().rstrip("/") if isinstance(raw_backend_url, str) and raw_backend_url.strip() else ""
+
+        use_backend = (mode == "backend") or (mode == "auto" and bool(backend_url))
+        if use_backend:
+            bearer_token = normalize_bearer_token(session_token) or get_request_bearer_token()
+            return await execute_refund_on_backend(
+                invoice_id=inv_id,
+                amount=dec_amount,
+                reason=clean_reason,
+                idempotency_key=clean_idemp,
+                approval_token=clean_token,
+                org_id=ctx["org_id"],
+                actor_id=ctx["user_id"],
+                bearer_token=bearer_token,
+                backend_url=backend_url or None,
+            )
 
         return await TicketRepository.issue_refund(
             inv_id,
             amount=dec_amount,
-            reason=reason.strip(),
-            idempotency_key=idempotency_key.strip(),
+            reason=clean_reason,
+            idempotency_key=clean_idemp,
             approval_token=clean_token,
             org_id=ctx["org_id"],
             actor_id=ctx["user_id"],

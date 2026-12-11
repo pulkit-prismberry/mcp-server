@@ -179,7 +179,7 @@ async def issue_refund(
     approval_token: Annotated[Optional[str], Field(default=None, description="Admin approval token (required if amount > 100.00).")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Execute refund atomically in PostgreSQL (`invoices` + `audit_logs`)."""
+    """Execute invoice refund via Backend billing service (v4.1) or live-verified DB fallback."""
     try:
         return await TicketService.issue_refund(
             invoice_id=invoice_id,

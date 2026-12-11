@@ -633,7 +633,35 @@ class TicketRepository:
 
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
+                # 0. CONTRACTS v4.1 live authorization re-check (never trust stale queued context)
+                await cur.execute(
+                    "SELECT id, org_id, role_id, is_active FROM users WHERE id = %s",
+                    (actor_id,),
+                )
+                actor_row = await cur.fetchone()
+                if not actor_row or str(actor_row.get("org_id")) != str(org_id):
+                    return error_response("UNAUTHORIZED", "Account not found in organization")
+                if not actor_row.get("is_active", False):
+                    return error_response("UNAUTHORIZED", "Account is disabled")
+
+                await cur.execute(
+                    """
+                    SELECT p.slug
+                    FROM role_permissions rp
+                    JOIN permissions p ON p.id = rp.permission_id
+                    WHERE rp.role_id = %s
+                    """,
+                    (str(actor_row["role_id"]),),
+                )
+                live_perms = {str(r["slug"]) for r in await cur.fetchall()}
+                if "*" not in live_perms and "refund.issue" not in live_perms:
+                    return error_response("FORBIDDEN", "Caller lacks live 'refund.issue' permission.")
+
                 # 1. Idempotency check FIRST in durable audit_logs
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    (f"{org_id}:refund.issue:{idempotency_key}",),
+                )
                 await cur.execute(
                     """
                     SELECT id, resource_id, details

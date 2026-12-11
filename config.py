@@ -39,6 +39,12 @@ class Settings:
     ALLOW_META_CONTEXT: bool = os.getenv("ALLOW_META_CONTEXT", "true").lower() in ("true", "1", "yes")
     INTERNAL_SERVICE_KEY: str = os.getenv("INTERNAL_SERVICE_KEY", "").strip()
 
+    # CONTRACTS v4.1 Hybrid Billing Authority (`issue_refund` delegation to support_ai-backend)
+    BACKEND_URL: str = os.getenv("BACKEND_URL", "").strip().rstrip("/")
+    BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "15.0"))
+    # 'auto' (use Backend HTTP when BACKEND_URL is set, else DB fallback) | 'backend' | 'database'
+    REFUND_EXECUTION_MODE: str = os.getenv("REFUND_EXECUTION_MODE", "auto").strip().lower()
+
     # JWT Settings (HS256 pinned)
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production-min-32-chars")
     JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
