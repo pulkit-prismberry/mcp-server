@@ -521,6 +521,84 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.state.executed_queries, [])
 
+    async def test_sign_internal_headers_and_call_backend_refund_helpers(self):
+        import os
+        from services.billing_client import call_backend_refund, sign_internal_headers
+
+        raw = b'{"actor_id":"a","org_id":"o","amount":"10.00"}'
+        headers = sign_internal_headers(
+            service_id="mcp-service",
+            method="POST",
+            path=f"/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund",
+            raw_body=raw,
+            secret=_TEST_SERVICE_KEY,
+        )
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["X-Service-Id"], "mcp-service")
+        expected_canonical = (
+            f"mcp-service:{headers['X-Timestamp']}:POST:"
+            f"/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund:"
+            f"{hashlib.sha256(raw).hexdigest()}"
+        )
+        expected_sig = hmac.new(
+            _TEST_SERVICE_KEY.encode("utf-8"),
+            expected_canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(headers["X-Service-Signature"], expected_sig)
+
+        captured: list[tuple[str, dict[str, str], bytes]] = []
+
+        def ok_or_fail_handler(request: httpx.Request) -> httpx.Response:
+            captured.append((str(request.url), dict(request.headers), request.content))
+            if request.headers["x-service-signature"] != expected_sig and b'"amount":"999.99"' in request.content:
+                return httpx.Response(400, json={"detail": "Exceeds balance"})
+            return httpx.Response(200, json={"refund_id": "ref-direct-1", "status": "refunded"})
+
+        real_async_client = httpx.AsyncClient
+        with patch.dict(os.environ, {"INTERNAL_SERVICE_KEY": _TEST_SERVICE_KEY}), patch(
+            "services.billing_client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(ok_or_fail_handler), **kw),
+        ):
+            res = await call_backend_refund(
+                backend_base_url="http://support_ai_backend:8000/",
+                invoice_id=CHARLIE_INVOICE_ID,
+                actor_id=ALICE_CONTEXT["user_id"],
+                org_id=ALICE_CONTEXT["org_id"],
+                amount="50.00",
+                reason="Direct helper call",
+                idempotency_key="idemp-direct-helper-1",
+            )
+            self.assertEqual(res["refund_id"], "ref-direct-1")
+            sent_url, sent_headers, sent_body = captured[-1]
+            self.assertEqual(
+                sent_url,
+                f"http://support_ai_backend:8000/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund",
+            )
+            self.assertEqual(sent_headers["x-service-id"], "mcp-service")
+            sent_canonical = (
+                f"mcp-service:{sent_headers['x-timestamp']}:POST:"
+                f"/api/v1/internal/invoices/{CHARLIE_INVOICE_ID}/refund:"
+                f"{hashlib.sha256(sent_body).hexdigest()}"
+            )
+            expected_sent_sig = hmac.new(
+                _TEST_SERVICE_KEY.encode("utf-8"),
+                sent_canonical.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(sent_headers["x-service-signature"], expected_sent_sig)
+
+            with self.assertRaises(httpx.HTTPStatusError):
+                await call_backend_refund(
+                    backend_base_url="http://support_ai_backend:8000",
+                    invoice_id=CHARLIE_INVOICE_ID,
+                    actor_id=ALICE_CONTEXT["user_id"],
+                    org_id=ALICE_CONTEXT["org_id"],
+                    amount="999.99",
+                    reason="Raises on 400",
+                    idempotency_key="idemp-direct-helper-err",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

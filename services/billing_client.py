@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -44,6 +45,33 @@ def build_internal_signature(
     ).hexdigest()
 
 
+def sign_internal_headers(
+    *,
+    service_id: str,
+    method: str,
+    path: str,
+    raw_body: bytes,
+    secret: str,
+    timestamp: Optional[int] = None,
+) -> dict[str, str]:
+    """Generate X-Service-Id, X-Timestamp, and X-Service-Signature (CONTRACTS.md v4.1)."""
+    ts_int = int(time.time()) if timestamp is None else int(timestamp)
+    signature = build_internal_signature(
+        service_id=service_id,
+        timestamp=ts_int,
+        method=method,
+        path=path,
+        body=raw_body,
+        secret=secret,
+    )
+    return {
+        "Content-Type": "application/json",
+        "X-Service-Id": service_id,
+        "X-Timestamp": str(ts_int),
+        "X-Service-Signature": signature,
+    }
+
+
 def sign_internal_request_headers(
     *,
     method: str,
@@ -59,21 +87,73 @@ def sign_internal_request_headers(
     if not resolved_secret:
         raise ValueError("INTERNAL_SERVICE_KEY is required to sign internal billing backend requests.")
 
-    ts = int(time.time()) if timestamp is None else int(timestamp)
-    signature = build_internal_signature(
+    return sign_internal_headers(
         service_id=resolved_service_id,
-        timestamp=ts,
         method=method,
         path=url_path,
-        body=raw_body,
+        raw_body=raw_body,
+        secret=resolved_secret,
+        timestamp=timestamp,
+    )
+
+
+async def call_backend_refund(
+    *,
+    backend_base_url: str,
+    invoice_id: str,
+    actor_id: str,
+    org_id: str,
+    amount: str,
+    reason: str,
+    idempotency_key: str,
+    approval_token: str | None = None,
+    service_id: Optional[str] = None,
+    secret: Optional[str] = None,
+    timeout: float = 10.0,
+    http_transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> dict[str, Any]:
+    """Send an HMAC-SHA256 signed POST /api/v1/internal/invoices/{id}/refund request to Backend."""
+    resolved_base = backend_base_url.rstrip("/")
+    path = f"/api/v1/internal/invoices/{invoice_id}/refund"
+    # Preserve optional subpath prefix (if any) in signed URL path
+    url_path = urlsplit(f"{resolved_base}{path}").path or path
+    payload = {
+        "actor_id": actor_id,
+        "org_id": org_id,
+        "amount": amount,
+        "reason": reason,
+        "idempotency_key": idempotency_key,
+        "approval_token": approval_token,
+    }
+    # IMPORTANT: Sign the exact bytes sent in `content=raw_body`
+    raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    resolved_secret = (
+        secret
+        if secret is not None
+        else (os.environ.get("INTERNAL_SERVICE_KEY") or getattr(settings, "INTERNAL_SERVICE_KEY", "")).strip()
+    )
+    if not resolved_secret:
+        raise KeyError("INTERNAL_SERVICE_KEY is required to sign internal billing backend requests.")
+
+    resolved_service_id = (service_id or getattr(settings, "INTERNAL_SERVICE_ID", "mcp-service") or "mcp-service").strip()
+    headers = sign_internal_headers(
+        service_id=resolved_service_id,
+        method="POST",
+        path=url_path,
+        raw_body=raw_body,
         secret=resolved_secret,
     )
-    return {
-        "Content-Type": "application/json",
-        "X-Service-Id": resolved_service_id,
-        "X-Timestamp": str(ts),
-        "X-Service-Signature": signature,
-    }
+    client_kwargs: dict[str, Any] = {"timeout": timeout}
+    if http_transport is not None:
+        client_kwargs["transport"] = http_transport
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        resp = await client.post(
+            f"{resolved_base}{path}",
+            content=raw_body,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
 
 def _parse_backend_error_response(resp: httpx.Response) -> dict[str, Any]:
