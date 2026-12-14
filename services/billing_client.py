@@ -190,15 +190,28 @@ def _parse_backend_error_response(resp: httpx.Response) -> dict[str, Any]:
                 "Billing backend internal refund endpoint is unavailable (404 Not Found).",
             )
         return error_response(err_code or "NOT_FOUND", msg, details=details_payload)
+    if resp.status_code == 400:
+        return error_response(err_code or "BAD_REQUEST", msg, details=details_payload)
     if resp.status_code == 401:
         return error_response(err_code or "UNAUTHORIZED", msg, details=details_payload)
     if resp.status_code == 403:
         return error_response(err_code or "FORBIDDEN", msg, details=details_payload)
     if resp.status_code == 409:
         return error_response(err_code or "CONFLICT", msg, details=details_payload)
-    if resp.status_code in (400, 422):
+    if resp.status_code == 422:
         return error_response(err_code or "VALIDATION_ERROR", msg, details=details_payload)
-    return error_response("SERVICE_UNAVAILABLE", msg, details=details_payload)
+    if resp.status_code == 429:
+        retry_after = resp.headers.get("Retry-After")
+        rate_details: dict[str, Any] = dict(details_payload) if isinstance(details_payload, dict) else {}
+        if details_payload is not None and not isinstance(details_payload, dict):
+            rate_details["detail"] = details_payload
+        rate_details["retryable"] = True
+        if retry_after and retry_after.strip():
+            rate_details["retry_after"] = retry_after.strip()
+        return error_response(err_code or "RATE_LIMITED", msg, details=rate_details)
+    if resp.status_code == 500:
+        return error_response(err_code or "INTERNAL_ERROR", msg, details=details_payload)
+    return error_response(err_code or "SERVICE_UNAVAILABLE", msg, details=details_payload)
 
 
 async def execute_refund_on_backend(

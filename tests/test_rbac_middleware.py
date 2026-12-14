@@ -117,6 +117,62 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.state.executed_queries, [])
 
+    async def test_update_ticket_status_rejects_read_only_ticket_read_own_caller(self):
+        # Caller with ONLY 'ticket.read:own' (no 'ticket.write:own' or 'ticket.status:update')
+        # must be rejected even when targeting their own resolved ticket with status='closed'.
+        read_only_customer = {
+            "user_id": CHARLIE_CONTEXT["user_id"],
+            "customer_id": CHARLIE_CONTEXT["customer_id"],
+            "org_id": CHARLIE_CONTEXT["org_id"],
+            "role": "ReadOnly_Customer",
+            "permissions": ["ticket.read:own", "kb.read:public"],
+            "is_active": True,
+        }
+        self.state.tickets[CHARLIE_TICKET_ID]["status"] = "resolved"
+        read_only_ctx = make_auth_context(
+            context=read_only_customer,
+            internal_service_key=_TEST_SERVICE_KEY,
+        )
+
+        # Blocked at decorator boundary before any SQL
+        res_tool = await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=read_only_ctx)
+        self.assertFalse(res_tool["success"])
+        self.assertEqual(res_tool["error"]["code"], "FORBIDDEN")
+        self.assertEqual(res_tool["error"]["details"]["error_type"], "PermissionDenied")
+        self.assertEqual(
+            res_tool["error"]["details"]["required_permissions"],
+            ["ticket.status:update", "ticket.write:own"],
+        )
+
+        # Blocked identically at TicketService layer too
+        res_svc = await TicketService.update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "closed",
+            user_context=read_only_customer,
+            internal_service_key=_TEST_SERVICE_KEY,
+        )
+        self.assertFalse(res_svc["success"])
+        self.assertEqual(res_svc["error"]["code"], "FORBIDDEN")
+        self.assertEqual(self.state.tickets[CHARLIE_TICKET_ID]["status"], "resolved")
+        self.assertEqual(self._business_queries(), [])
+
+        # Caller with 'ticket.write:own' CAN close their own resolved ticket, but not reopen
+        write_own_ctx = make_auth_context(
+            context={
+                **read_only_customer,
+                "role": "End_Customer",
+                "permissions": ["ticket.read:own", "ticket.write:own"],
+            },
+            internal_service_key=_TEST_SERVICE_KEY,
+        )
+        res_reopen = await update_ticket_status(CHARLIE_TICKET_ID, "in_progress", ctx=write_own_ctx)
+        self.assertFalse(res_reopen["success"])
+        self.assertEqual(res_reopen["error"]["code"], "FORBIDDEN")
+
+        res_close = await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=write_own_ctx)
+        self.assertTrue(res_close["success"], res_close)
+        self.assertEqual(res_close["data"]["status"], "closed")
+
     async def test_fastmcp_preserves_all_registered_tools_and_hides_ctx(self):
         tools = await mcp.list_tools()
         names = {t.name for t in tools}

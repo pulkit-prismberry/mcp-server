@@ -91,7 +91,7 @@ class TicketDetails(BaseModel):
     status: TicketStatus = Field(..., description="Current status: open, in_progress, resolved, closed.")
     priority: TicketPriority = Field(..., description="Priority: low, medium, high, urgent.")
     category: TicketCategory = Field(default=TicketCategory.GENERAL, description="Category: billing, technical, account, general.")
-    channel: Optional[str] = Field(default="web", description="Ticket Channel: chat, email, web, phone.")
+    channel: Optional[str] = Field(default="chat", description="Ticket Channel: chat, email, web, phone.")
     customer_email: Optional[str] = Field(default=None, description="Customer contact email.")
     customer_name: Optional[str] = Field(default=None, description="Full name of customer.")
     customer_age: Optional[int] = Field(default=None, description="Customer age demographic.")

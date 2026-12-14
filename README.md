@@ -128,7 +128,7 @@ Connect your inspector (`npx @mcpjam/inspector@latest` or `npx @modelcontextprot
 | `get_ticket_details` | Read | `ticket.read:org` \| `ticket.read:own` | Returns ticket fields + chronological public `messages` (`ticket_notes` excluded). |
 | `search_tickets` | Read | `ticket.read:org` \| `ticket.read:own` | Case-insensitive `ILIKE` search returning `list[dict]` in `data` (`status`, `priority`, `category`, pagination). |
 | `create_ticket` | Write | `ticket.write:org` \| `ticket.write:own` | Staff escalation requires valid org `customer_id`; customer auto-binds self. Supports `idempotency_key`. |
-| `update_ticket_status` | Write | `ticket.status:update` \| `ticket.read:own` \| `ticket.write:own` | Accepts standardized `resolution` field; staff state machine (`CONFLICT` on invalid); customer may only close own `resolved` ticket. Supports `idempotency_key`. |
+| `update_ticket_status` | Write | `ticket.status:update` \| `ticket.write:own` | Accepts standardized `resolution` field; staff state machine (`CONFLICT` on invalid); customer may only close own `resolved` ticket. Supports `idempotency_key` (with parameter-hash conflict detection). |
 | `get_internal_notes` | Read | `ticket.note:read` | Staff-only private notes ordered by `created_at ASC` (`End_Customer` -> `403`). |
 | `add_internal_note` | Write | `ticket.note:write` | Inserts staff whisper with `author_id = user_id`. Supports `idempotency_key`. |
 | `add_ticket_message` | Write | `ticket.write:org` \| `ticket.write:own` | Posts public dialogue (`customer`, `support_agent`, `ai_agent`, `system`). Updates `first_response_at` on staff/AI reply. Supports `idempotency_key`. |

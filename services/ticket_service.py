@@ -134,7 +134,7 @@ class TicketService:
         category: str = "general",
         priority: str = "medium",
         customer_id: Optional[str] = None,
-        channel: str = "web",
+        channel: str = "chat",
         product_name: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         user_context: Optional[Any] = None,
@@ -163,7 +163,7 @@ class TicketService:
                 f"Invalid priority. Must be one of: {', '.join(sorted(VALID_PRIORITIES))}",
             )
 
-        norm_channel = (channel or "web").strip().lower()
+        norm_channel = (channel or "chat").strip().lower()
         if norm_channel not in VALID_CHANNELS:
             return error_response(
                 "VALIDATION_ERROR",
@@ -209,7 +209,6 @@ class TicketService:
         denied = enforce_permissions(
             ctx,
             "ticket.status:update",
-            "ticket.read:own",
             "ticket.write:own",
             tool_name="update_ticket_status",
         )

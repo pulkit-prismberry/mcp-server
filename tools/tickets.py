@@ -59,7 +59,7 @@ async def create_ticket(
     category: Annotated[str, Field(default="general", description="Issue category: 'billing', 'technical', 'account', 'general', 'product', 'security'.")] = "general",
     priority: Annotated[Optional[str], Field(default="medium", description="Urgency: 'low', 'medium', 'high', 'urgent'.")] = "medium",
     customer_id: Annotated[Optional[str], Field(default=None, description="Target customer UUID (required for staff with ticket.write:org; self-bound for End_Customer).")] = None,
-    channel: Annotated[Optional[str], Field(default="web", description="Intake channel: 'web', 'chat', 'email', 'phone'.")] = "web",
+    channel: Annotated[Optional[str], Field(default="chat", description="Intake channel: 'chat', 'web', 'email', 'phone'.")] = "chat",
     product_name: Annotated[Optional[str], Field(default=None, description="Optional product name context.")] = None,
     invoice_id: Annotated[Optional[str], Field(default=None, description="Deprecated compatibility field.")] = None,
     idempotency_key: Annotated[Optional[str], Field(default=None, description="Optional idempotency key for safe retries.")] = None,
@@ -77,7 +77,7 @@ async def create_ticket(
             category=category,
             priority=priority or "medium",
             customer_id=customer_id,
-            channel=channel or "web",
+            channel=channel or "chat",
             product_name=product_name,
             idempotency_key=idempotency_key,
         )
@@ -85,7 +85,7 @@ async def create_ticket(
         return error_response("INTERNAL_ERROR", f"Failed to create ticket: {exc}")
 
 
-@require_permissions("ticket.status:update", "ticket.read:own", "ticket.write:own")
+@require_permissions("ticket.status:update", "ticket.write:own")
 async def update_ticket_status(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
     status: Annotated[str, Field(description="New status ('open', 'in_progress', 'resolved', 'closed').")],

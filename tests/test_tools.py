@@ -138,6 +138,18 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["success"])
         self.assertEqual(result["data"]["category"], "technical")
         self.assertEqual(result["data"]["priority"], "urgent")
+        self.assertEqual(result["data"]["channel"], "chat")
+
+        explicit_web = await create_ticket(
+            title="Web portal ticket",
+            description="Explicitly passed web channel remains supported.",
+            category="billing",
+            channel="web",
+            customer_id=CHARLIE_CONTEXT["customer_id"],
+            ctx=self.ctx,
+        )
+        self.assertTrue(explicit_web["success"])
+        self.assertEqual(explicit_web["data"]["channel"], "web")
 
         missing_cust = await create_ticket(
             title="Missing customer id",
@@ -310,6 +322,105 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(s1["success"] and s2["success"])
         self.assertEqual(s1["data"]["status"], "in_progress")
         self.assertEqual(s2["data"]["status"], "in_progress")
+
+    async def test_mutating_tools_idempotency_conflict_on_different_parameters(self):
+        # 1. create_ticket: same key + different parameters -> CONFLICT
+        c_ok = await create_ticket(
+            title="Original idempotent ticket",
+            description="Initial ticket payload description.",
+            category="billing",
+            customer_id=CHARLIE_CONTEXT["customer_id"],
+            idempotency_key="idemp-conflict-create-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertTrue(c_ok["success"], c_ok)
+        ticket_count = len(self.state.tickets)
+
+        c_conflict = await create_ticket(
+            title="Different ticket title",
+            description="Initial ticket payload description.",
+            category="billing",
+            customer_id=CHARLIE_CONTEXT["customer_id"],
+            idempotency_key="idemp-conflict-create-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertFalse(c_conflict["success"])
+        self.assertEqual(c_conflict["error"]["code"], "CONFLICT")
+        self.assertEqual(len(self.state.tickets), ticket_count)
+
+        # 2. update_ticket_status: ticket A resolved, then reused key for ticket B closed -> CONFLICT
+        self.state.tickets[CHARLIE_TICKET_ID]["status"] = "open"
+        self.state.tickets[OTHER_ORG_A_TICKET_ID]["status"] = "open"
+        u_ok = await update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "resolved",
+            resolution="Resolved ticket A",
+            idempotency_key="idemp-conflict-status-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertTrue(u_ok["success"], u_ok)
+
+        u_replay = await update_ticket_status(
+            CHARLIE_TICKET_ID,
+            "resolved",
+            resolution="Resolved ticket A",
+            idempotency_key="idemp-conflict-status-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertTrue(u_replay["success"])
+        self.assertEqual(u_replay["data"]["id"], CHARLIE_TICKET_ID)
+
+        u_conflict = await update_ticket_status(
+            OTHER_ORG_A_TICKET_ID,
+            "closed",
+            idempotency_key="idemp-conflict-status-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertFalse(u_conflict["success"])
+        self.assertEqual(u_conflict["error"]["code"], "CONFLICT")
+        self.assertEqual(self.state.tickets[OTHER_ORG_A_TICKET_ID]["status"], "open")
+
+        # 3. add_internal_note: same key + different note -> CONFLICT
+        n_ok = await add_internal_note(
+            CHARLIE_TICKET_ID,
+            "Original internal note",
+            idempotency_key="idemp-conflict-note-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertTrue(n_ok["success"], n_ok)
+        notes_count = len(self.state.notes)
+
+        n_conflict = await add_internal_note(
+            CHARLIE_TICKET_ID,
+            "Mutated internal note",
+            idempotency_key="idemp-conflict-note-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertFalse(n_conflict["success"])
+        self.assertEqual(n_conflict["error"]["code"], "CONFLICT")
+        self.assertEqual(len(self.state.notes), notes_count)
+
+        # 4. add_ticket_message: same key + different body/sender_type -> CONFLICT
+        m_ok = await add_ticket_message(
+            CHARLIE_TICKET_ID,
+            "Original message body",
+            sender_type="support_agent",
+            idempotency_key="idemp-conflict-msg-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertTrue(m_ok["success"], m_ok)
+        msg_count = len(self.state.ticket_messages)
+
+        m_conflict = await add_ticket_message(
+            CHARLIE_TICKET_ID,
+            "Different message body",
+            sender_type="support_agent",
+            idempotency_key="idemp-conflict-msg-1",
+            ctx=self.bob_ctx,
+        )
+        self.assertFalse(m_conflict["success"])
+        self.assertEqual(m_conflict["error"]["code"], "CONFLICT")
+        self.assertEqual(len(self.state.ticket_messages), msg_count)
 
 
 class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
@@ -519,6 +630,67 @@ class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(res_missing_url["success"])
             self.assertEqual(res_missing_url["error"]["code"], "SERVICE_UNAVAILABLE")
 
+        self.assertEqual(self.state.executed_queries, [])
+
+    async def test_billing_client_http_error_mappings_and_timeout(self):
+        real_async_client = httpx.AsyncClient
+        mock_billing_settings = _billing_settings_mock()
+        alice_ctx = make_auth_context(context=ALICE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+
+        cases = [
+            (400, {}, {"detail": "Insufficient refundable balance"}, "BAD_REQUEST"),
+            (
+                400,
+                {},
+                {"detail": {"code": "REQUIRES_APPROVAL", "message": "Needs admin approval"}},
+                "REQUIRES_APPROVAL",
+            ),
+            (422, {}, {"detail": "Unprocessable amount precision"}, "VALIDATION_ERROR"),
+            (429, {"Retry-After": "30"}, {"detail": "Too many refund requests"}, "RATE_LIMITED"),
+            (500, {}, {"detail": "Internal database panic"}, "INTERNAL_ERROR"),
+            (502, {}, {"detail": "Bad Gateway"}, "SERVICE_UNAVAILABLE"),
+            (503, {}, {"detail": "Service temporarily unavailable"}, "SERVICE_UNAVAILABLE"),
+        ]
+
+        for idx, (status_code, resp_headers, body_json, expected_code) in enumerate(cases):
+            def _make_handler(sc: int, hdrs: dict[str, str], payload: dict):
+                return lambda _req: httpx.Response(sc, headers=hdrs, json=payload)
+
+            mock_transport = httpx.MockTransport(_make_handler(status_code, resp_headers, body_json))
+            with patch("services.billing_client.settings", mock_billing_settings), patch(
+                "services.billing_client.httpx.AsyncClient",
+                side_effect=lambda **kw: real_async_client(transport=mock_transport, **kw),
+            ):
+                res = await issue_refund(
+                    invoice_id=CHARLIE_INVOICE_ID,
+                    amount="25.00",
+                    reason="HTTP error mapping test",
+                    idempotency_key=f"idemp-http-map-{idx}",
+                    ctx=alice_ctx,
+                )
+            self.assertFalse(res["success"], f"Expected failure for HTTP {status_code}")
+            self.assertEqual(res["error"]["code"], expected_code, f"Mismatch for HTTP {status_code}: {res}")
+            if status_code == 429:
+                self.assertEqual(res["error"]["details"]["retryable"], True)
+                self.assertEqual(res["error"]["details"]["retry_after"], "30")
+
+        def read_timeout(_req: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Backend read timed out")
+
+        with patch("services.billing_client.settings", mock_billing_settings), patch(
+            "services.billing_client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(read_timeout), **kw),
+        ):
+            res_timeout = await issue_refund(
+                invoice_id=CHARLIE_INVOICE_ID,
+                amount="25.00",
+                reason="Timeout mapping test",
+                idempotency_key="idemp-http-timeout",
+                ctx=alice_ctx,
+            )
+        self.assertFalse(res_timeout["success"])
+        self.assertEqual(res_timeout["error"]["code"], "SERVICE_UNAVAILABLE")
+        self.assertIn("timed out", res_timeout["error"]["message"].lower())
         self.assertEqual(self.state.executed_queries, [])
 
     async def test_sign_internal_headers_and_call_backend_refund_helpers(self):

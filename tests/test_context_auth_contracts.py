@@ -85,6 +85,9 @@ class TestToolSchemaCleanliness(unittest.IsolatedAsyncioTestCase):
         self.assertIn("resolution", update_props)
         self.assertNotIn("reason", update_props)
 
+        create_props = (tools_by_name["create_ticket"].inputSchema or {}).get("properties", {})
+        self.assertEqual(create_props["channel"]["default"], "chat")
+
         refund_schema = tools_by_name["issue_refund"].inputSchema or {}
         self.assertIn("idempotency_key", refund_schema.get("properties", {}))
         self.assertNotIn("idempotency_key", refund_schema.get("required", []))

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+import hashlib
 import json
 from typing import Any, Optional
 import uuid
@@ -69,16 +70,23 @@ def _parse_uuid(value: Any, *, field_name: str) -> tuple[Optional[str], Optional
         return None, error_response("VALIDATION_ERROR", f"Invalid UUID format for '{field_name}'.")
 
 
+def _compute_request_hash(params: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of canonical sorted compact JSON mutation parameters."""
+    canonical = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def _acquire_idempotency_replay(
     cur: Any,
     *,
     org_id: str,
     action: str,
     idempotency_key: Optional[str],
-) -> Optional[dict[str, Any]]:
-    """Serialize concurrent retries per idempotency_key and return cached response if already committed."""
+    request_hash: Optional[str] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Serialize concurrent retries per idempotency_key, verify parameter hash, and return replay or CONFLICT."""
     if not idempotency_key:
-        return None
+        return None, None
 
     await cur.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -91,18 +99,34 @@ async def _acquire_idempotency_replay(
         WHERE org_id = %s
           AND action = %s
           AND details->>'idempotency_key' = %s
+        ORDER BY created_at DESC
         LIMIT 1
         """,
         (org_id, action, idempotency_key),
     )
     existing = await cur.fetchone()
     if not existing:
-        return None
+        return None, None
     details = existing.get("details") or {}
     if isinstance(details, str):
         details = json.loads(details)
+
+    stored_hash = details.get("request_hash")
+    if request_hash is not None and stored_hash != request_hash:
+        return None, error_response(
+            "CONFLICT",
+            f"Idempotency key '{idempotency_key}' was already used with different request parameters.",
+            details={"idempotency_key": idempotency_key, "action": action},
+        )
+
     response_payload = details.get("response")
-    return dict(response_payload) if isinstance(response_payload, dict) else None
+    if isinstance(response_payload, dict):
+        return dict(response_payload), None
+    return None, error_response(
+        "CONFLICT",
+        f"Idempotency key '{idempotency_key}' has an invalid or conflicting prior record.",
+        details={"idempotency_key": idempotency_key, "action": action},
+    )
 
 
 async def _record_idempotency_result(
@@ -115,13 +139,19 @@ async def _record_idempotency_result(
     resource_id: str,
     idempotency_key: Optional[str],
     result_data: dict[str, Any],
+    request_hash: Optional[str] = None,
 ) -> None:
-    """Persist durable idempotency result into audit_logs inside the active DB transaction."""
+    """Persist durable idempotency result and canonical parameter hash into audit_logs."""
     if not idempotency_key:
         return
 
     audit_id = str(uuid.uuid4())
-    payload = {"idempotency_key": idempotency_key, "response": result_data}
+    payload: dict[str, Any] = {
+        "idempotency_key": idempotency_key,
+        "response": result_data,
+    }
+    if request_hash is not None:
+        payload["request_hash"] = request_hash
     await cur.execute(
         f"""
         INSERT INTO audit_logs (
@@ -248,14 +278,45 @@ class TicketRepository:
         actor_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
+        raw_target = (
+            str(target_customer_id).strip()
+            if target_customer_id is not None and str(target_customer_id).strip()
+            else None
+        )
+        if can_write_org and raw_target:
+            try:
+                normalized_target_cust: Optional[str] = str(uuid.UUID(raw_target))
+            except ValueError:
+                normalized_target_cust = raw_target
+        else:
+            normalized_target_cust = str(caller_customer_id) if (not can_write_org and caller_customer_id) else None
+
+        req_hash = _compute_request_hash(
+            {
+                "action": "mcp.ticket.create",
+                "org_id": org_id,
+                "can_write_org": can_write_org,
+                "customer_id": normalized_target_cust,
+                "title": title,
+                "description": description,
+                "category": category,
+                "priority": priority,
+                "channel": channel,
+                "product_name": product_name,
+            }
+        )
+
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
-                replay = await _acquire_idempotency_replay(
+                replay, replay_err = await _acquire_idempotency_replay(
                     cur,
                     org_id=org_id,
                     action="mcp.ticket.create",
                     idempotency_key=idempotency_key,
+                    request_hash=req_hash,
                 )
+                if replay_err is not None:
+                    return replay_err
                 if replay is not None:
                     return success_response(replay)
 
@@ -314,6 +375,7 @@ class TicketRepository:
                     resource_id=serialized["id"],
                     idempotency_key=idempotency_key,
                     result_data=serialized,
+                    request_hash=req_hash,
                 )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
@@ -337,14 +399,27 @@ class TicketRepository:
         if tid_err:
             return tid_err
 
+        req_hash = _compute_request_hash(
+            {
+                "action": "mcp.ticket.status_update",
+                "org_id": org_id,
+                "ticket_id": parsed_tid,
+                "status": target_status,
+                "resolution": resolution,
+            }
+        )
+
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
-                replay = await _acquire_idempotency_replay(
+                replay, replay_err = await _acquire_idempotency_replay(
                     cur,
                     org_id=org_id,
                     action="mcp.ticket.status_update",
                     idempotency_key=idempotency_key,
+                    request_hash=req_hash,
                 )
+                if replay_err is not None:
+                    return replay_err
                 if replay is not None:
                     return success_response(replay)
 
@@ -400,6 +475,7 @@ class TicketRepository:
                     resource_id=parsed_tid,
                     idempotency_key=idempotency_key,
                     result_data=serialized,
+                    request_hash=req_hash,
                 )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
@@ -461,14 +537,26 @@ class TicketRepository:
         if tid_err:
             return tid_err
 
+        req_hash = _compute_request_hash(
+            {
+                "action": "mcp.ticket_note.create",
+                "org_id": org_id,
+                "ticket_id": parsed_tid,
+                "note": note,
+            }
+        )
+
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
-                replay = await _acquire_idempotency_replay(
+                replay, replay_err = await _acquire_idempotency_replay(
                     cur,
                     org_id=org_id,
                     action="mcp.ticket_note.create",
                     idempotency_key=idempotency_key,
+                    request_hash=req_hash,
                 )
+                if replay_err is not None:
+                    return replay_err
                 if replay is not None:
                     return success_response(replay)
 
@@ -499,6 +587,7 @@ class TicketRepository:
                     resource_id=serialized["id"],
                     idempotency_key=idempotency_key,
                     result_data=serialized,
+                    request_hash=req_hash,
                 )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
@@ -523,14 +612,27 @@ class TicketRepository:
         if tid_err:
             return tid_err
 
+        req_hash = _compute_request_hash(
+            {
+                "action": "mcp.ticket_message.create",
+                "org_id": org_id,
+                "ticket_id": parsed_tid,
+                "body": body,
+                "sender_type": sender_type,
+            }
+        )
+
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
-                replay = await _acquire_idempotency_replay(
+                replay, replay_err = await _acquire_idempotency_replay(
                     cur,
                     org_id=org_id,
                     action="mcp.ticket_message.create",
                     idempotency_key=idempotency_key,
+                    request_hash=req_hash,
                 )
+                if replay_err is not None:
+                    return replay_err
                 if replay is not None:
                     return success_response(replay)
 
@@ -582,6 +684,7 @@ class TicketRepository:
                     resource_id=serialized["id"],
                     idempotency_key=idempotency_key,
                     result_data=serialized,
+                    request_hash=req_hash,
                 )
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)

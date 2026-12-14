@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.1.2] - 2026-12-14 (Idempotency Parameter Hashing, RBAC & Contract Alignment)
+
+### Fixed
+- **Mutation Idempotency Parameter Verification (`db/ticket_repository.py`):** `_acquire_idempotency_replay` and `_record_idempotency_result` now compute and compare a canonical SHA-256 `request_hash` (`_compute_request_hash`) across `create_ticket`, `update_ticket_status`, `add_internal_note`, and `add_ticket_message`. Replaying the same `idempotency_key` with matching parameters returns the cached response; reusing an `idempotency_key` with different parameters returns `CONFLICT`.
+- **`update_ticket_status` Permission Hardening (`tools/tickets.py`, `services/ticket_service.py`):** Removed `ticket.read:own` from `update_ticket_status` so callers holding only read permissions (`ticket.read:own`) cannot mutate ticket status; only `ticket.status:update` and `ticket.write:own` (restricted to own `resolved -> closed`) are accepted.
+- **Billing Client HTTP Error Mapping (`services/billing_client.py`):** Mapped HTTP `400` (without `detail.code`) to `BAD_REQUEST`, `422` to `VALIDATION_ERROR`, `429` to retryable `RATE_LIMITED` (preserving `Retry-After` in `details`), `500` to `INTERNAL_ERROR`, and `502`/`503`/network timeouts to `SERVICE_UNAVAILABLE`.
+- **Ticket Channel Default Alignment (`tools/tickets.py`, `services/ticket_service.py`, `models/ticket.py`, `MCP_TOOLS_CATALOG.md`):** Aligned `create_ticket`'s default `channel` to `"chat"` matching `CONTRACTS.md` Section 7.3, `support_ai-backend/app/models/ticket.py`, and Orchestrator `tool_contract.py`.
+
+---
+
 ## [4.1.1] - 2026-12-11 (Security Audit Remediation & Contract Sync)
 
 ### Security & Architecture
