@@ -229,6 +229,26 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(spoof_sender["success"])
         self.assertEqual(spoof_sender["error"]["code"], "FORBIDDEN")
 
+        spoof_ai = await add_ticket_message(
+            CHARLIE_TICKET_ID,
+            "Direct non-escalation AI spoof",
+            sender_type="ai_agent",
+            ctx=self.charlie_ctx,
+        )
+        self.assertFalse(spoof_ai["success"])
+        self.assertEqual(spoof_ai["error"]["code"], "FORBIDDEN")
+
+        esc_ai = await add_ticket_message(
+            CHARLIE_TICKET_ID,
+            "Escalation transcript AI turn",
+            sender_type="ai_agent",
+            idempotency_key="job-123:escalation:msg:1",
+            ctx=self.charlie_ctx,
+        )
+        self.assertTrue(esc_ai["success"], esc_ai)
+        self.assertEqual(esc_ai["data"]["sender_type"], "ai_agent")
+        self.assertIsNone(esc_ai["data"]["sender_id"])
+
         other_ticket = await add_ticket_message(OTHER_ORG_A_TICKET_ID, "Snooping", ctx=self.charlie_ctx)
         self.assertFalse(other_ticket["success"])
         self.assertEqual(other_ticket["error"]["code"], "NOT_FOUND")
@@ -248,7 +268,14 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         details = await get_ticket_details(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
         self.assertTrue(details["success"], details)
         bodies = [m["body"] for m in details["data"]["messages"]]
-        self.assertEqual(bodies, ["Customer follow-up", "Automated AI triage reply"])
+        self.assertEqual(
+            bodies,
+            [
+                "Customer follow-up",
+                "Escalation transcript AI turn",
+                "Automated AI triage reply",
+            ],
+        )
 
     async def test_mutating_tools_operation_idempotency_replay(self):
         before_tickets = len(self.state.tickets)

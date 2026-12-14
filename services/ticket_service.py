@@ -377,8 +377,20 @@ class TicketService:
                 f"Invalid sender_type '{sender_type}'. Must be one of: {', '.join(sorted(VALID_SENDER_TYPES))}",
             )
 
-        if not is_staff_write and norm_sender != "customer":
-            return error_response("FORBIDDEN", "Customers may only post 'customer' messages on their own tickets.")
+        if not is_staff_write:
+            resolved_idemp = _resolve_idempotency_key(idempotency_key)
+            is_escalation_handoff = bool(
+                norm_sender == "ai_agent"
+                and resolved_idemp
+                and ":escalation:msg:" in resolved_idemp
+            )
+            if norm_sender != "customer" and not is_escalation_handoff:
+                return error_response(
+                    "FORBIDDEN",
+                    "Customers may only post 'customer' messages on their own tickets.",
+                )
+        else:
+            resolved_idemp = _resolve_idempotency_key(idempotency_key)
 
         sender_id = None if norm_sender in {"ai_agent", "system"} else ctx["user_id"]
         is_staff_access = is_staff_write or has_permission(ctx, "ticket.read:org")
@@ -392,7 +404,7 @@ class TicketService:
             org_id=ctx["org_id"],
             is_staff_access=is_staff_access,
             caller_customer_id=ctx.get("customer_id"),
-            idempotency_key=_resolve_idempotency_key(idempotency_key),
+            idempotency_key=resolved_idemp,
         )
 
     # -----------------------------------------------------------------------
