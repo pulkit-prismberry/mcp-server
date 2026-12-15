@@ -38,6 +38,7 @@ _TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
 CANONICAL_TOOL_NAMES = [
     "get_ticket_details",
     "search_tickets",
+    "get_assigned_tickets",
     "get_ticket_summary",
     "create_ticket",
     "update_ticket_status",

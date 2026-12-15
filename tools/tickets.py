@@ -35,6 +35,14 @@ async def search_tickets(
     category: Annotated[Optional[str], Field(default=None, description="Optional category filter.")] = None,
     limit: Annotated[Optional[int], Field(default=10, ge=1, le=50, description="Max results to return (default: 10).")] = 10,
     offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    customer_id: Annotated[Optional[str], Field(default=None, description="Optional customer UUID filter (staff with ticket.read:org only).")] = None,
+    assigned_to_me: Annotated[Optional[bool], Field(default=False, description="If true, filter to caller's assigned tickets (staff only).")] = False,
+    assigned_agent_id: Annotated[Optional[str], Field(default=None, description="Optional assigned staff user UUID filter (staff only).")] = None,
+    unassigned_only: Annotated[Optional[bool], Field(default=False, description="If true, return only unassigned tickets (staff only).")] = False,
+    channel: Annotated[Optional[str], Field(default=None, description="Optional intake channel filter ('chat', 'web', 'email', 'phone').")] = None,
+    product_name: Annotated[Optional[str], Field(default=None, description="Optional product name substring filter (case-insensitive).")] = None,
+    created_after: Annotated[Optional[str], Field(default=None, description="Optional ISO-8601 lower bound on ticket creation timestamp.")] = None,
+    created_before: Annotated[Optional[str], Field(default=None, description="Optional ISO-8601 upper bound on ticket creation timestamp.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Search tickets within caller scope directly from PostgreSQL (returns list[dict] in data)."""
@@ -46,9 +54,67 @@ async def search_tickets(
             category=category,
             limit=limit or 10,
             offset=offset or 0,
+            customer_id=customer_id,
+            assigned_to_me=bool(assigned_to_me),
+            assigned_agent_id=assigned_agent_id,
+            unassigned_only=bool(unassigned_only),
+            channel=channel,
+            product_name=product_name,
+            created_after=created_after,
+            created_before=created_before,
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
+
+
+@require_permissions(
+    "ticket.read:org",
+    message="Only staff with 'ticket.read:org' permission can query assigned agent queues.",
+)
+async def get_assigned_tickets(
+    agent_id: Annotated[
+        Optional[str],
+        Field(default=None, description="Target staff user UUID (defaults to authenticated caller when omitted and unassigned_only is false)."),
+    ] = None,
+    unassigned_only: Annotated[
+        Optional[bool],
+        Field(default=False, description="If true, overrides agent_id and returns unassigned backlog tickets."),
+    ] = False,
+    status: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional ticket status filter ('open', 'in_progress', 'resolved', 'closed')."),
+    ] = None,
+    priority: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional priority filter ('low', 'medium', 'high', 'urgent')."),
+    ] = None,
+    category: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional category filter."),
+    ] = None,
+    limit: Annotated[
+        Optional[int],
+        Field(default=10, ge=1, le=50, description="Max results to return (default: 10)."),
+    ] = 10,
+    offset: Annotated[
+        Optional[int],
+        Field(default=0, ge=0, description="Pagination offset."),
+    ] = 0,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Retrieve tickets assigned to a staff agent or the unassigned organization queue."""
+    try:
+        return await TicketService.get_assigned_tickets(
+            agent_id=agent_id,
+            unassigned_only=bool(unassigned_only),
+            status=status,
+            priority=priority,
+            category=category,
+            limit=limit or 10,
+            offset=offset or 0,
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to retrieve assigned tickets: {exc}")
 
 
 @require_permissions(
@@ -274,6 +340,7 @@ def register_ticket_tools(mcp: Any) -> None:
     """Register all Contract v4.1 canonical tools and probes with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
     mcp.tool()(search_tickets)
+    mcp.tool()(get_assigned_tickets)
     mcp.tool()(get_ticket_summary)
     mcp.tool()(create_ticket)
     mcp.tool()(update_ticket_status)

@@ -552,6 +552,10 @@ class _MockCursor:
             cust_filter = None
             if "customer_id = %s" in norm_sql:
                 cust_filter = str(params[idx]); idx += 1
+            unassigned_only = "assigned_agent_id IS NULL" in norm_sql
+            agent_filter = None
+            if not unassigned_only and "assigned_agent_id = %s" in norm_sql:
+                agent_filter = str(params[idx]); idx += 1
             status_filter = None
             if "LOWER(status) = %s" in norm_sql:
                 status_filter = str(params[idx]).lower(); idx += 1
@@ -561,6 +565,18 @@ class _MockCursor:
             category_filter = None
             if "LOWER(category) = %s" in norm_sql:
                 category_filter = str(params[idx]).lower(); idx += 1
+            channel_filter = None
+            if "LOWER(channel) = %s" in norm_sql:
+                channel_filter = str(params[idx]).lower(); idx += 1
+            product_term = None
+            if "product_name ILIKE %s" in norm_sql:
+                product_term = str(params[idx]).strip("%").lower(); idx += 1
+            created_after = None
+            if "created_at >= %s" in norm_sql:
+                created_after = params[idx]; idx += 1
+            created_before = None
+            if "created_at <= %s" in norm_sql:
+                created_before = params[idx]; idx += 1
             query_term = None
             if "(title ILIKE %s OR description ILIKE %s)" in norm_sql:
                 raw_pat = str(params[idx])
@@ -575,11 +591,23 @@ class _MockCursor:
                     continue
                 if cust_filter is not None and t["customer_id"] != cust_filter:
                     continue
+                if unassigned_only and t.get("assigned_agent_id") is not None:
+                    continue
+                if agent_filter is not None and t.get("assigned_agent_id") != agent_filter:
+                    continue
                 if status_filter is not None and t["status"].lower() != status_filter:
                     continue
                 if priority_filter is not None and t["priority"].lower() != priority_filter:
                     continue
                 if category_filter is not None and t["category"].lower() != category_filter:
+                    continue
+                if channel_filter is not None and str(t.get("channel") or "").lower() != channel_filter:
+                    continue
+                if product_term is not None and product_term not in str(t.get("product_name") or "").lower():
+                    continue
+                if created_after is not None and t["created_at"] < created_after:
+                    continue
+                if created_before is not None and t["created_at"] > created_before:
                     continue
                 if query_term is not None:
                     if query_term not in t["title"].lower() and query_term not in t["description"].lower():

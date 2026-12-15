@@ -201,6 +201,13 @@ class TicketRepository:
         status: Optional[str] = None,
         priority: Optional[str] = None,
         category: Optional[str] = None,
+        filter_customer_id: Optional[str] = None,
+        assigned_agent_id: Optional[str] = None,
+        unassigned_only: bool = False,
+        channel: Optional[str] = None,
+        product_name: Optional[str] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
         limit: int = 10,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -216,6 +223,15 @@ class TicketRepository:
         if not is_staff_read:
             conditions.append("customer_id = %s")
             params.append(customer_id)
+        else:
+            if filter_customer_id:
+                conditions.append("customer_id = %s")
+                params.append(filter_customer_id)
+            if unassigned_only:
+                conditions.append("assigned_agent_id IS NULL")
+            elif assigned_agent_id:
+                conditions.append("assigned_agent_id = %s")
+                params.append(assigned_agent_id)
 
         if status:
             conditions.append("LOWER(status) = %s")
@@ -226,6 +242,18 @@ class TicketRepository:
         if category:
             conditions.append("LOWER(category) = %s")
             params.append(category.strip().lower())
+        if channel:
+            conditions.append("LOWER(channel) = %s")
+            params.append(channel.strip().lower())
+        if product_name:
+            conditions.append("product_name ILIKE %s")
+            params.append(f"%{product_name.strip()}%")
+        if created_after is not None:
+            conditions.append("created_at >= %s")
+            params.append(created_after)
+        if created_before is not None:
+            conditions.append("created_at <= %s")
+            params.append(created_before)
         if query:
             pattern = f"%{query.strip()}%"
             conditions.append("(title ILIKE %s OR description ILIKE %s)")

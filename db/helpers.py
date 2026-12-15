@@ -1,7 +1,7 @@
 """Shared PostgreSQL serialization and UUID validation helpers for repositories."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
 import uuid
@@ -38,3 +38,25 @@ def parse_uuid(value: Any, *, field_name: str) -> tuple[Optional[str], Optional[
         return str(uuid.UUID(raw)), None
     except ValueError:
         return None, error_response("VALIDATION_ERROR", f"Invalid UUID format for '{field_name}'.")
+
+
+def parse_iso_datetime(
+    value: Any,
+    *,
+    field_name: str,
+) -> tuple[Optional[datetime], Optional[dict[str, Any]]]:
+    """Parse an ISO-8601 datetime string into a UTC-aware datetime object."""
+    raw = str(value).strip() if value is not None else ""
+    if not raw:
+        return None, error_response("VALIDATION_ERROR", f"{field_name} cannot be empty.")
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None, error_response(
+            "VALIDATION_ERROR",
+            f"Invalid ISO-8601 datetime format for '{field_name}'.",
+        )
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt, None

@@ -6,6 +6,7 @@ import logging
 from typing import Any, Optional
 
 from db.connection import DatabaseManager
+from db.helpers import parse_iso_datetime, parse_uuid
 from db.ticket_repository import TicketRepository
 from services.billing_client import execute_refund_on_backend
 from services.common import resolve_caller as _resolve_caller
@@ -81,10 +82,18 @@ class TicketService:
         category: Optional[str] = None,
         limit: int = 10,
         offset: int = 0,
+        customer_id: Optional[str] = None,
+        assigned_to_me: bool = False,
+        assigned_agent_id: Optional[str] = None,
+        unassigned_only: bool = False,
+        channel: Optional[str] = None,
+        product_name: Optional[str] = None,
+        created_after: Optional[str] = None,
+        created_before: Optional[str] = None,
         user_context: Optional[Any] = None,
         internal_service_key: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Search tickets directly in PostgreSQL using ILIKE and RBAC scoping."""
+        """Search tickets directly in PostgreSQL using ILIKE, queue filters, and RBAC scoping."""
         ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
         if auth_err:
             return auth_err
@@ -93,14 +102,160 @@ class TicketService:
         if denied is not None:
             return denied
 
+        is_staff_read = has_permission(ctx, "ticket.read:org")
+        raw_cid = customer_id.strip() if isinstance(customer_id, str) and customer_id.strip() else None
+        raw_aid = assigned_agent_id.strip() if isinstance(assigned_agent_id, str) and assigned_agent_id.strip() else None
+
+        filter_customer_id: Optional[str] = None
+        effective_agent_id: Optional[str] = None
+
+        if not is_staff_read:
+            if assigned_to_me or unassigned_only or raw_aid is not None:
+                return error_response(
+                    "FORBIDDEN",
+                    "Only staff with 'ticket.read:org' permission can filter tickets by assignee queue.",
+                )
+            if raw_cid is not None:
+                parsed_cid, cid_err = parse_uuid(raw_cid, field_name="customer_id")
+                if cid_err:
+                    return cid_err
+                caller_cid = ctx.get("customer_id")
+                if not caller_cid or parsed_cid != str(caller_cid):
+                    return error_response(
+                        "FORBIDDEN",
+                        "Customers can only search their own tickets.",
+                    )
+        else:
+            if raw_cid is not None:
+                filter_customer_id, cid_err = parse_uuid(raw_cid, field_name="customer_id")
+                if cid_err:
+                    return cid_err
+            if unassigned_only and (assigned_to_me or raw_aid is not None):
+                return error_response(
+                    "VALIDATION_ERROR",
+                    "Cannot combine 'unassigned_only' with 'assigned_to_me' or 'assigned_agent_id'.",
+                )
+            if assigned_to_me:
+                effective_agent_id = str(ctx["user_id"])
+            elif raw_aid is not None:
+                effective_agent_id, aid_err = parse_uuid(raw_aid, field_name="assigned_agent_id")
+                if aid_err:
+                    return aid_err
+
+        norm_channel: Optional[str] = None
+        if isinstance(channel, str) and channel.strip():
+            norm_channel = channel.strip().lower()
+            if norm_channel not in VALID_CHANNELS:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid channel. Must be one of: {', '.join(sorted(VALID_CHANNELS))}",
+                )
+
+        parsed_after = None
+        if isinstance(created_after, str) and created_after.strip():
+            parsed_after, after_err = parse_iso_datetime(created_after, field_name="created_after")
+            if after_err:
+                return after_err
+
+        parsed_before = None
+        if isinstance(created_before, str) and created_before.strip():
+            parsed_before, before_err = parse_iso_datetime(created_before, field_name="created_before")
+            if before_err:
+                return before_err
+
+        if parsed_after is not None and parsed_before is not None and parsed_after > parsed_before:
+            return error_response(
+                "VALIDATION_ERROR",
+                "'created_after' must not be later than 'created_before'.",
+            )
+
         return await TicketRepository.search_tickets(
             org_id=ctx["org_id"],
             customer_id=ctx.get("customer_id"),
-            is_staff_read=has_permission(ctx, "ticket.read:org"),
+            is_staff_read=is_staff_read,
             query=query.strip() if isinstance(query, str) and query.strip() else None,
             status=status.strip().lower() if isinstance(status, str) and status.strip() else None,
             priority=priority.strip().lower() if isinstance(priority, str) and priority.strip() else None,
             category=category.strip().lower() if isinstance(category, str) and category.strip() else None,
+            filter_customer_id=filter_customer_id,
+            assigned_agent_id=effective_agent_id,
+            unassigned_only=bool(unassigned_only) if is_staff_read else False,
+            channel=norm_channel,
+            product_name=product_name.strip() if isinstance(product_name, str) and product_name.strip() else None,
+            created_after=parsed_after,
+            created_before=parsed_before,
+            limit=limit,
+            offset=offset,
+        )
+
+    # -----------------------------------------------------------------------
+    # Tool 2b: get_assigned_tickets
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    async def get_assigned_tickets(
+        cls,
+        agent_id: Optional[str] = None,
+        unassigned_only: bool = False,
+        status: Optional[str] = None,
+        priority: Optional[str] = None,
+        category: Optional[str] = None,
+        limit: int = 10,
+        offset: int = 0,
+        user_context: Optional[Any] = None,
+        internal_service_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve tickets assigned to a staff agent or the unassigned backlog queue."""
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
+        if auth_err:
+            return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.read:org",
+            tool_name="get_assigned_tickets",
+            message="Only staff with 'ticket.read:org' permission can query assigned agent queues.",
+        )
+        if denied is not None:
+            return denied
+
+        norm_status: Optional[str] = None
+        if isinstance(status, str) and status.strip():
+            norm_status = status.strip().lower()
+            if norm_status not in VALID_STATUSES:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid status '{status}'. Must be one of: {', '.join(sorted(VALID_STATUSES))}",
+                )
+
+        norm_priority: Optional[str] = None
+        if isinstance(priority, str) and priority.strip():
+            norm_priority = priority.strip().lower()
+            if norm_priority not in VALID_PRIORITIES:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid priority '{priority}'. Must be one of: {', '.join(sorted(VALID_PRIORITIES))}",
+                )
+
+        effective_agent_id: Optional[str] = None
+        if not unassigned_only:
+            raw_aid = agent_id.strip() if isinstance(agent_id, str) and agent_id.strip() else None
+            if raw_aid is not None:
+                effective_agent_id, aid_err = parse_uuid(raw_aid, field_name="agent_id")
+                if aid_err:
+                    return aid_err
+            else:
+                effective_agent_id = str(ctx["user_id"])
+
+        return await TicketRepository.search_tickets(
+            org_id=ctx["org_id"],
+            customer_id=ctx.get("customer_id"),
+            is_staff_read=True,
+            status=norm_status,
+            priority=norm_priority,
+            category=category.strip().lower() if isinstance(category, str) and category.strip() else None,
+            assigned_agent_id=effective_agent_id,
+            unassigned_only=bool(unassigned_only),
             limit=limit,
             offset=offset,
         )
