@@ -181,6 +181,45 @@ class TestCreateAndModifyTicket(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
 
+    async def test_create_ticket_round_robin_and_availability(self):
+        charlie_ctx = make_auth_context(context=CHARLIE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        # Org A has Alice (aaaaaaa1...) and Bob (bbbbbbb1...) ordered by users.id ASC
+        t1 = await create_ticket(
+            title="Round robin ticket 1",
+            description="Testing automatic round-robin assignment #1",
+            category="technical",
+            ctx=charlie_ctx,
+        )
+        t2 = await create_ticket(
+            title="Round robin ticket 2",
+            description="Testing automatic round-robin assignment #2",
+            category="billing",
+            ctx=charlie_ctx,
+        )
+        t3 = await create_ticket(
+            title="Round robin ticket 3",
+            description="Testing automatic round-robin wraps cleanly",
+            category="technical",
+            ctx=charlie_ctx,
+        )
+        self.assertTrue(t1["success"])
+        self.assertTrue(t2["success"])
+        self.assertTrue(t3["success"])
+        self.assertEqual(t1["data"]["assigned_agent_id"], ALICE_CONTEXT["user_id"])
+        self.assertEqual(t2["data"]["assigned_agent_id"], BOB_CONTEXT["user_id"])
+        self.assertEqual(t3["data"]["assigned_agent_id"], ALICE_CONTEXT["user_id"])
+
+        # Mark Alice unavailable; next ticket must go to Bob
+        self.state.users[ALICE_CONTEXT["user_id"]]["is_available"] = False
+        t4 = await create_ticket(
+            title="Round robin ticket 4",
+            description="Unavailable agents are skipped cleanly",
+            category="technical",
+            ctx=charlie_ctx,
+        )
+        self.assertTrue(t4["success"])
+        self.assertEqual(t4["data"]["assigned_agent_id"], BOB_CONTEXT["user_id"])
+
 
 class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

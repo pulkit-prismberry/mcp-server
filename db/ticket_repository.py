@@ -57,6 +57,92 @@ def _parse_count_map(value: Any) -> dict[str, int]:
     return {str(k): int(v) for k, v in raw.items()}
 
 
+async def _auto_pick_agent_id_in_tx(cur: Any, *, org_id: str) -> Optional[str]:
+    """
+    Transactionally pick the next eligible available staff agent for `org_id`
+    using the organization's `org_routing_settings` and `org_routing_state` cursor.
+    """
+    await cur.execute(
+        "INSERT INTO org_routing_settings (org_id) VALUES (%s) ON CONFLICT (org_id) DO NOTHING",
+        (org_id,),
+    )
+    await cur.execute(
+        "SELECT auto_assign_enabled, strategy FROM org_routing_settings WHERE org_id = %s",
+        (org_id,),
+    )
+    settings_row = await cur.fetchone()
+    if settings_row and not settings_row.get("auto_assign_enabled", True):
+        return None
+    strategy = (settings_row or {}).get("strategy") or "round_robin"
+
+    await cur.execute(
+        """
+        SELECT u.id, u.max_active_tickets,
+               COALESCE(t.cnt, 0) AS active_count
+        FROM users u
+        LEFT JOIN customers c ON c.user_id = u.id
+        LEFT JOIN (
+            SELECT assigned_agent_id, COUNT(*)::int AS cnt
+            FROM tickets
+            WHERE org_id = %s
+              AND status IN ('open', 'in_progress')
+              AND assigned_agent_id IS NOT NULL
+            GROUP BY assigned_agent_id
+        ) t ON t.assigned_agent_id = u.id
+        WHERE u.org_id = %s
+          AND u.is_active = TRUE
+          AND u.is_available = TRUE
+          AND c.id IS NULL
+          AND EXISTS (
+              SELECT 1
+              FROM role_permissions rp
+              JOIN permissions p ON p.id = rp.permission_id
+              WHERE rp.role_id = u.role_id
+                AND p.slug IN ('ticket.write:org', '*')
+          )
+          AND (u.max_active_tickets IS NULL OR COALESCE(t.cnt, 0) < u.max_active_tickets)
+        ORDER BY u.id ASC
+        """,
+        (org_id, org_id),
+    )
+    candidates = await cur.fetchall()
+    if not candidates:
+        return None
+
+    if strategy == "least_loaded":
+        chosen = min(candidates, key=lambda r: (int(r["active_count"]), str(r["id"])))
+        return str(chosen["id"])
+
+    await cur.execute(
+        "INSERT INTO org_routing_state (org_id) VALUES (%s) ON CONFLICT (org_id) DO NOTHING",
+        (org_id,),
+    )
+    await cur.execute(
+        "SELECT last_assigned_agent_id FROM org_routing_state WHERE org_id = %s FOR UPDATE",
+        (org_id,),
+    )
+    state_row = await cur.fetchone()
+    last_id = str(state_row["last_assigned_agent_id"]) if state_row and state_row.get("last_assigned_agent_id") else None
+
+    ordered_ids = [str(r["id"]) for r in candidates]
+    if last_id is None:
+        chosen_id = ordered_ids[0]
+    elif last_id in ordered_ids:
+        chosen_id = ordered_ids[(ordered_ids.index(last_id) + 1) % len(ordered_ids)]
+    else:
+        chosen_id = next((uid for uid in ordered_ids if uid > last_id), ordered_ids[0])
+
+    await cur.execute(
+        """
+        UPDATE org_routing_state
+        SET last_assigned_agent_id = %s, updated_at = NOW()
+        WHERE org_id = %s
+        """,
+        (chosen_id, org_id),
+    )
+    return chosen_id
+
+
 def _compute_request_hash(params: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest of canonical sorted compact JSON mutation parameters."""
     canonical = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
@@ -506,20 +592,22 @@ class TicketRepository:
                         return error_response("FORBIDDEN", "Caller has no linked customer profile")
                     resolved_cust_id = str(caller_customer_id)
 
+                assigned_agent_id = await _auto_pick_agent_id_in_tx(cur, org_id=org_id)
                 new_id = str(uuid.uuid4())
                 await cur.execute(
                     f"""
                     INSERT INTO tickets (
-                        id, org_id, customer_id, title, description, category,
+                        id, org_id, customer_id, assigned_agent_id, title, description, category,
                         priority, channel, product_name, status, created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'open', NOW(), NOW())
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'open', NOW(), NOW())
                     RETURNING {_TICKET_COLUMNS}
                     """,
                     (
                         new_id,
                         org_id,
                         resolved_cust_id,
+                        assigned_agent_id,
                         title,
                         description,
                         category,
@@ -530,6 +618,20 @@ class TicketRepository:
                 )
                 created = await cur.fetchone()
                 serialized = _serialize_row(created)
+                if assigned_agent_id is not None:
+                    await cur.execute(
+                        """
+                        INSERT INTO audit_logs (id, org_id, actor_id, action, resource_type, resource_id, details, created_at)
+                        VALUES (%s, %s, %s, 'ticket.auto_assigned', 'tickets', %s, %s::jsonb, NOW())
+                        """,
+                        (
+                            str(uuid.uuid4()),
+                            org_id,
+                            actor_id,
+                            serialized["id"],
+                            json.dumps({"assigned_agent_id": assigned_agent_id, "source": "mcp.create_ticket"}),
+                        ),
+                    )
                 await _record_idempotency_result(
                     cur,
                     org_id=org_id,

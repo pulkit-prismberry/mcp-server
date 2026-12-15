@@ -81,6 +81,8 @@ class MockPostgresState:
                 "email": ALICE_CONTEXT["email"],
                 "full_name": ALICE_CONTEXT["full_name"],
                 "is_active": True,
+                "is_available": True,
+                "max_active_tickets": None,
             },
             BOB_CONTEXT["user_id"]: {
                 "id": BOB_CONTEXT["user_id"],
@@ -89,6 +91,8 @@ class MockPostgresState:
                 "email": BOB_CONTEXT["email"],
                 "full_name": BOB_CONTEXT["full_name"],
                 "is_active": True,
+                "is_available": True,
+                "max_active_tickets": None,
             },
             CHARLIE_CONTEXT["user_id"]: {
                 "id": CHARLIE_CONTEXT["user_id"],
@@ -97,6 +101,8 @@ class MockPostgresState:
                 "email": CHARLIE_CONTEXT["email"],
                 "full_name": CHARLIE_CONTEXT["full_name"],
                 "is_active": True,
+                "is_available": True,
+                "max_active_tickets": None,
             },
             DAVE_CONTEXT["user_id"]: {
                 "id": DAVE_CONTEXT["user_id"],
@@ -105,6 +111,8 @@ class MockPostgresState:
                 "email": DAVE_CONTEXT["email"],
                 "full_name": DAVE_CONTEXT["full_name"],
                 "is_active": True,
+                "is_available": True,
+                "max_active_tickets": None,
             },
             EVE_CONTEXT["user_id"]: {
                 "id": EVE_CONTEXT["user_id"],
@@ -113,6 +121,8 @@ class MockPostgresState:
                 "email": EVE_CONTEXT["email"],
                 "full_name": EVE_CONTEXT["full_name"],
                 "is_active": True,
+                "is_available": True,
+                "max_active_tickets": None,
             },
         }
 
@@ -263,6 +273,8 @@ class MockPostgresState:
         self.ticket_messages: list[dict[str, Any]] = []
         self.notes: list[dict[str, Any]] = []
         self.audit_logs: list[dict[str, Any]] = []
+        self.org_routing_settings: dict[str, dict[str, Any]] = {}
+        self.org_routing_state: dict[str, dict[str, Any]] = {}
 
 
 class _MockTransaction:
@@ -278,6 +290,8 @@ class _MockTransaction:
             "ticket_messages": copy.deepcopy(st.ticket_messages),
             "notes": copy.deepcopy(st.notes),
             "audit_logs": copy.deepcopy(st.audit_logs),
+            "org_routing_settings": copy.deepcopy(st.org_routing_settings),
+            "org_routing_state": copy.deepcopy(st.org_routing_state),
         }
         return self
 
@@ -289,6 +303,8 @@ class _MockTransaction:
             st.ticket_messages = self._snapshot["ticket_messages"]
             st.notes = self._snapshot["notes"]
             st.audit_logs = self._snapshot["audit_logs"]
+            st.org_routing_settings = self._snapshot["org_routing_settings"]
+            st.org_routing_state = self._snapshot["org_routing_state"]
         self._conn.rls_org_id = None
 
 
@@ -350,6 +366,39 @@ class _MockCursor:
             role = st.roles.get(rid)
             if role and (self._conn.rls_org_id is None or role["org_id"] == self._conn.rls_org_id):
                 self._rows = [{"id": role["id"], "name": role["name"]}]
+            return
+
+        if "FROM users u LEFT JOIN customers c" in norm_sql:
+            oid = str(params[0])
+            cust_user_ids = {c.get("user_id") for c in st.customers.values() if c.get("user_id")}
+            eligible: list[dict[str, Any]] = []
+            for u in st.users.values():
+                if u["org_id"] != oid or not u.get("is_active", True) or not u.get("is_available", True):
+                    continue
+                if u["id"] in cust_user_ids:
+                    continue
+                role = st.roles.get(u["role_id"], {})
+                perms = set(role.get("permissions", []))
+                if not ({"ticket.write:org", "*"} & perms):
+                    continue
+                active_cnt = sum(
+                    1
+                    for t in st.tickets.values()
+                    if t["org_id"] == oid
+                    and t["status"] in ("open", "in_progress")
+                    and t.get("assigned_agent_id") == u["id"]
+                )
+                max_t = u.get("max_active_tickets")
+                if max_t is None or active_cnt < int(max_t):
+                    eligible.append(
+                        {
+                            "id": u["id"],
+                            "max_active_tickets": max_t,
+                            "active_count": active_cnt,
+                        }
+                    )
+            eligible.sort(key=lambda r: str(r["id"]))
+            self._rows = eligible
             return
 
         if "FROM role_permissions rp JOIN permissions p" in norm_sql:
@@ -617,8 +666,43 @@ class _MockCursor:
             self._rows = matches[offset : offset + limit]
             return
 
+        if norm_sql.startswith("INSERT INTO org_routing_settings "):
+            oid = str(params[0])
+            if oid not in st.org_routing_settings:
+                st.org_routing_settings[oid] = {
+                    "org_id": oid,
+                    "auto_assign_enabled": True,
+                    "strategy": "round_robin",
+                    "assign_on_escalation_only": False,
+                }
+            return
+
+        if "FROM org_routing_settings WHERE org_id = %s" in norm_sql:
+            oid = str(params[0])
+            row = st.org_routing_settings.get(oid)
+            self._rows = [dict(row)] if row else []
+            return
+
+        if norm_sql.startswith("INSERT INTO org_routing_state "):
+            oid = str(params[0])
+            if oid not in st.org_routing_state:
+                st.org_routing_state[oid] = {"org_id": oid, "last_assigned_agent_id": None}
+            return
+
+        if "FROM org_routing_state WHERE org_id = %s" in norm_sql:
+            oid = str(params[0])
+            row = st.org_routing_state.get(oid)
+            self._rows = [dict(row)] if row else []
+            return
+
+        if norm_sql.startswith("UPDATE org_routing_state SET last_assigned_agent_id = %s"):
+            agent_id, oid = str(params[0]), str(params[1])
+            if oid in st.org_routing_state:
+                st.org_routing_state[oid]["last_assigned_agent_id"] = agent_id
+            return
+
         if norm_sql.startswith("INSERT INTO tickets "):
-            new_id, oid, cid, title, desc, cat, prio, channel, prod = params
+            new_id, oid, cid, assigned_agent_id, title, desc, cat, prio, channel, prod = params
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 raise RuntimeError("RLS violation on tickets insert")
             now = datetime.now(timezone.utc)
@@ -626,7 +710,7 @@ class _MockCursor:
                 "id": str(new_id),
                 "org_id": str(oid),
                 "customer_id": str(cid),
-                "assigned_agent_id": None,
+                "assigned_agent_id": str(assigned_agent_id) if assigned_agent_id is not None else None,
                 "title": title,
                 "description": desc,
                 "status": "open",
