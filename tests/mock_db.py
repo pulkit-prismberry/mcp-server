@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import re
@@ -407,6 +407,95 @@ class _MockCursor:
             return
 
         # Tickets queries
+        if norm_sql.startswith("WITH filtered AS") and "AS by_status" in norm_sql:
+            idx = 0
+            oid = str(params[idx]); idx += 1
+            cutoff = None
+            if "make_interval(days => %s)" in norm_sql:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=int(params[idx])); idx += 1
+            cat_filter = None
+            if "LOWER(category) = %s" in norm_sql:
+                cat_filter = str(params[idx]).lower(); idx += 1
+            pri_filter = None
+            if "LOWER(priority) = %s" in norm_sql:
+                pri_filter = str(params[idx]).lower(); idx += 1
+            chan_filter = None
+            if "LOWER(channel) = %s" in norm_sql:
+                chan_filter = str(params[idx]).lower(); idx += 1
+            aid_filter = None
+            if "assigned_agent_id = %s" in norm_sql:
+                aid_filter = str(params[idx]); idx += 1
+
+            rls_ok = not self._conn.rls_org_id or self._conn.rls_org_id == oid
+            matches = []
+            if rls_ok:
+                for t in st.tickets.values():
+                    if t["org_id"] != oid:
+                        continue
+                    if cutoff is not None and t["created_at"] < cutoff:
+                        continue
+                    if cat_filter is not None and str(t.get("category") or "").lower() != cat_filter:
+                        continue
+                    if pri_filter is not None and str(t.get("priority") or "").lower() != pri_filter:
+                        continue
+                    if chan_filter is not None and str(t.get("channel") or "").lower() != chan_filter:
+                        continue
+                    if aid_filter is not None and t.get("assigned_agent_id") != aid_filter:
+                        continue
+                    matches.append(t)
+
+            by_status: dict[str, int] = {}
+            by_priority: dict[str, int] = {}
+            by_category: dict[str, int] = {}
+            by_channel: dict[str, int] = {}
+            csat_vals: list[int] = []
+            first_resp_mins: list[float] = []
+            res_mins: list[float] = []
+            unassigned = 0
+
+            for t in matches:
+                if not t.get("assigned_agent_id"):
+                    unassigned += 1
+                s_k = str(t.get("status") or "unknown").lower()
+                p_k = str(t.get("priority") or "unknown").lower()
+                c_k = str(t.get("category") or "unknown").lower()
+                ch_k = str(t.get("channel") or "unknown").lower()
+                by_status[s_k] = by_status.get(s_k, 0) + 1
+                by_priority[p_k] = by_priority.get(p_k, 0) + 1
+                by_category[c_k] = by_category.get(c_k, 0) + 1
+                by_channel[ch_k] = by_channel.get(ch_k, 0) + 1
+                if t.get("csat_rating") is not None:
+                    csat_vals.append(int(t["csat_rating"]))
+                if t.get("first_response_at") is not None and t.get("created_at") is not None:
+                    first_resp_mins.append(
+                        (t["first_response_at"] - t["created_at"]).total_seconds() / 60.0
+                    )
+                if t.get("resolved_at") is not None and t.get("created_at") is not None:
+                    res_mins.append(
+                        (t["resolved_at"] - t["created_at"]).total_seconds() / 60.0
+                    )
+
+            def _avg_dec(vals: list[float] | list[int]) -> Optional[Decimal]:
+                if not vals:
+                    return None
+                avg_val = sum(Decimal(str(v)) for v in vals) / Decimal(len(vals))
+                return avg_val.quantize(Decimal("0.01"))
+
+            self._rows = [
+                {
+                    "total_tickets": len(matches),
+                    "unassigned_count": unassigned,
+                    "avg_csat_rating": _avg_dec(csat_vals),
+                    "avg_first_response_minutes": _avg_dec(first_resp_mins),
+                    "avg_resolution_minutes": _avg_dec(res_mins),
+                    "by_status": by_status,
+                    "by_priority": by_priority,
+                    "by_category": by_category,
+                    "by_channel": by_channel,
+                }
+            ]
+            return
+
         if "SELECT id FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s" in norm_sql:
             tid, oid, cid = str(params[0]), str(params[1]), str(params[2])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:

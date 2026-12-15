@@ -106,6 +106,82 @@ class TicketService:
         )
 
     # -----------------------------------------------------------------------
+    # Tool 2a: get_ticket_summary
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    async def get_ticket_summary(
+        cls,
+        days: Optional[int] = None,
+        category: Optional[str] = None,
+        priority: Optional[str] = None,
+        channel: Optional[str] = None,
+        assigned_to_me: bool = False,
+        assigned_agent_id: Optional[str] = None,
+        user_context: Optional[Any] = None,
+        internal_service_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return organization queue breakdowns, CSAT average, and live SLA timings (staff-only)."""
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
+        if auth_err:
+            return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.read:org",
+            tool_name="get_ticket_summary",
+            message="Only staff with 'ticket.read:org' permission can view organization queue and SLA metrics.",
+        )
+        if denied is not None:
+            return denied
+
+        if days is not None:
+            if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 365:
+                return error_response("VALIDATION_ERROR", "'days' must be an integer between 1 and 365.")
+
+        norm_category: Optional[str] = None
+        if isinstance(category, str) and category.strip():
+            norm_category = category.strip().lower()
+            if norm_category not in VALID_CATEGORIES:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid category. Must be one of: {', '.join(sorted(VALID_CATEGORIES))}",
+                )
+
+        norm_priority: Optional[str] = None
+        if isinstance(priority, str) and priority.strip():
+            norm_priority = priority.strip().lower()
+            if norm_priority not in VALID_PRIORITIES:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid priority. Must be one of: {', '.join(sorted(VALID_PRIORITIES))}",
+                )
+
+        norm_channel: Optional[str] = None
+        if isinstance(channel, str) and channel.strip():
+            norm_channel = channel.strip().lower()
+            if norm_channel not in VALID_CHANNELS:
+                return error_response(
+                    "VALIDATION_ERROR",
+                    f"Invalid channel. Must be one of: {', '.join(sorted(VALID_CHANNELS))}",
+                )
+
+        effective_agent_id: Optional[str] = (
+            str(ctx["user_id"])
+            if assigned_to_me
+            else (str(assigned_agent_id).strip() if isinstance(assigned_agent_id, str) and assigned_agent_id.strip() else None)
+        )
+
+        return await TicketRepository.get_ticket_summary(
+            org_id=ctx["org_id"],
+            days=days,
+            category=norm_category,
+            priority=norm_priority,
+            channel=norm_channel,
+            assigned_agent_id=effective_agent_id,
+        )
+
+    # -----------------------------------------------------------------------
     # Tool 3: create_ticket
     # -----------------------------------------------------------------------
 

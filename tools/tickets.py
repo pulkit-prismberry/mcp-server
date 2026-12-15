@@ -51,6 +51,51 @@ async def search_tickets(
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
 
 
+@require_permissions(
+    "ticket.read:org",
+    message="Only staff with 'ticket.read:org' permission can view organization queue and SLA metrics.",
+)
+async def get_ticket_summary(
+    days: Annotated[
+        Optional[int],
+        Field(default=None, ge=1, le=365, description="Optional rolling lookback window in days (1-365)."),
+    ] = None,
+    category: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional category filter ('billing', 'technical', 'account', 'general', 'product', 'security')."),
+    ] = None,
+    priority: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional priority filter ('low', 'medium', 'high', 'urgent')."),
+    ] = None,
+    channel: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional intake channel filter ('chat', 'web', 'email', 'phone')."),
+    ] = None,
+    assigned_to_me: Annotated[
+        Optional[bool],
+        Field(default=False, description="If true, scope metrics to tickets assigned to the authenticated caller."),
+    ] = False,
+    assigned_agent_id: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional staff user UUID filter (ignored when assigned_to_me is true)."),
+    ] = None,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Retrieve organization queue breakdowns, CSAT average, and live SLA timing metrics (staff-only)."""
+    try:
+        return await TicketService.get_ticket_summary(
+            days=days,
+            category=category,
+            priority=priority,
+            channel=channel,
+            assigned_to_me=bool(assigned_to_me),
+            assigned_agent_id=assigned_agent_id,
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to compute ticket summary: {exc}")
+
+
 @require_permissions("ticket.write:org", "ticket.write:own")
 async def create_ticket(
     title: Annotated[Optional[str], Field(default=None, description="Ticket title / headline.")] = None,
@@ -229,6 +274,7 @@ def register_ticket_tools(mcp: Any) -> None:
     """Register all Contract v4.1 canonical tools and probes with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
     mcp.tool()(search_tickets)
+    mcp.tool()(get_ticket_summary)
     mcp.tool()(create_ticket)
     mcp.tool()(update_ticket_status)
     mcp.tool()(get_ticket_messages)

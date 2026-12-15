@@ -13,6 +13,7 @@ from tools.tickets import (
     create_ticket,
     get_internal_notes,
     get_ticket_details,
+    get_ticket_summary,
     issue_refund,
     search_tickets,
     update_ticket_status,
@@ -102,6 +103,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         calls = [
             ("get_ticket_details", await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)),
             ("search_tickets", await search_tickets(query="billing", ctx=ctx)),
+            ("get_ticket_summary", await get_ticket_summary(ctx=ctx)),
             ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before DB", ctx=ctx)),
             ("update_ticket_status", await update_ticket_status(CHARLIE_TICKET_ID, "closed", ctx=ctx)),
             ("get_internal_notes", await get_internal_notes(CHARLIE_TICKET_ID, ctx=ctx)),
@@ -179,6 +181,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         expected = {
             "get_ticket_details",
             "search_tickets",
+            "get_ticket_summary",
             "create_ticket",
             "update_ticket_status",
             "get_internal_notes",

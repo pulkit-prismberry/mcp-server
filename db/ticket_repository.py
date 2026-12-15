@@ -47,6 +47,16 @@ _TICKET_MESSAGES_AGG_SQL = (
 )
 
 
+def _parse_count_map(value: Any) -> dict[str, int]:
+    """Normalize PostgreSQL json_object_agg breakdown maps into {str: int} dicts."""
+    if value is None:
+        return {}
+    raw = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): int(v) for k, v in raw.items()}
+
+
 def _compute_request_hash(params: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest of canonical sorted compact JSON mutation parameters."""
     canonical = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
@@ -237,6 +247,155 @@ class TicketRepository:
             return error_response(exc.code, exc.message)
 
         return success_response([_serialize_row(r) for r in rows])
+
+    @classmethod
+    async def get_ticket_summary(
+        cls,
+        *,
+        org_id: str,
+        days: Optional[int] = None,
+        category: Optional[str] = None,
+        priority: Optional[str] = None,
+        channel: Optional[str] = None,
+        assigned_agent_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Compute organization queue counts, breakdowns, CSAT average, and live SLA timings."""
+        parsed_aid: Optional[str] = None
+        if assigned_agent_id is not None and str(assigned_agent_id).strip():
+            parsed_aid, aid_err = _parse_uuid(assigned_agent_id, field_name="assigned_agent_id")
+            if aid_err:
+                return aid_err
+
+        conditions = ["org_id = %s"]
+        params: list[Any] = [org_id]
+
+        if days is not None:
+            conditions.append("created_at >= NOW() - make_interval(days => %s)")
+            params.append(int(days))
+        if category:
+            conditions.append("LOWER(category) = %s")
+            params.append(category.strip().lower())
+        if priority:
+            conditions.append("LOWER(priority) = %s")
+            params.append(priority.strip().lower())
+        if channel:
+            conditions.append("LOWER(channel) = %s")
+            params.append(channel.strip().lower())
+        if parsed_aid:
+            conditions.append("assigned_agent_id = %s")
+            params.append(parsed_aid)
+
+        where_sql = " AND ".join(conditions)
+        sql = f"""
+        WITH filtered AS (
+            SELECT
+                status,
+                priority,
+                category,
+                channel,
+                assigned_agent_id,
+                csat_rating,
+                first_response_at,
+                resolved_at,
+                created_at
+            FROM tickets
+            WHERE {where_sql}
+        ),
+        summary AS (
+            SELECT
+                COUNT(*)::int AS total_tickets,
+                COUNT(*) FILTER (WHERE assigned_agent_id IS NULL)::int AS unassigned_count,
+                ROUND(AVG(csat_rating)::numeric, 2) AS avg_csat_rating,
+                ROUND(
+                    (AVG(EXTRACT(EPOCH FROM (first_response_at - created_at)) / 60.0)
+                        FILTER (WHERE first_response_at IS NOT NULL))::numeric,
+                    2
+                ) AS avg_first_response_minutes,
+                ROUND(
+                    (AVG(EXTRACT(EPOCH FROM (resolved_at - created_at)) / 60.0)
+                        FILTER (WHERE resolved_at IS NOT NULL))::numeric,
+                    2
+                ) AS avg_resolution_minutes
+            FROM filtered
+        ),
+        status_agg AS (
+            SELECT COALESCE(json_object_agg(k, cnt), '{{}}'::json) AS val
+            FROM (
+                SELECT COALESCE(LOWER(status), 'unknown') AS k, COUNT(*)::int AS cnt
+                FROM filtered
+                GROUP BY COALESCE(LOWER(status), 'unknown')
+            ) s
+        ),
+        priority_agg AS (
+            SELECT COALESCE(json_object_agg(k, cnt), '{{}}'::json) AS val
+            FROM (
+                SELECT COALESCE(LOWER(priority), 'unknown') AS k, COUNT(*)::int AS cnt
+                FROM filtered
+                GROUP BY COALESCE(LOWER(priority), 'unknown')
+            ) p
+        ),
+        category_agg AS (
+            SELECT COALESCE(json_object_agg(k, cnt), '{{}}'::json) AS val
+            FROM (
+                SELECT COALESCE(LOWER(category), 'unknown') AS k, COUNT(*)::int AS cnt
+                FROM filtered
+                GROUP BY COALESCE(LOWER(category), 'unknown')
+            ) c
+        ),
+        channel_agg AS (
+            SELECT COALESCE(json_object_agg(k, cnt), '{{}}'::json) AS val
+            FROM (
+                SELECT COALESCE(LOWER(channel), 'unknown') AS k, COUNT(*)::int AS cnt
+                FROM filtered
+                GROUP BY COALESCE(LOWER(channel), 'unknown')
+            ) ch
+        )
+        SELECT
+            s.total_tickets,
+            s.unassigned_count,
+            s.avg_csat_rating,
+            s.avg_first_response_minutes,
+            s.avg_resolution_minutes,
+            st.val AS by_status,
+            pr.val AS by_priority,
+            ca.val AS by_category,
+            ch.val AS by_channel
+        FROM summary s
+        CROSS JOIN status_agg st
+        CROSS JOIN priority_agg pr
+        CROSS JOIN category_agg ca
+        CROSS JOIN channel_agg ch
+        """
+
+        try:
+            async with DatabaseManager.session(org_id=org_id) as cur:
+                await cur.execute(sql, tuple(params))
+                row = await cur.fetchone()
+        except DatabaseUnavailableError as exc:
+            return error_response(exc.code, exc.message)
+
+        row_data = row or {}
+        return success_response(
+            {
+                "org_id": org_id,
+                "filters": {
+                    "days": int(days) if days is not None else None,
+                    "category": category.strip().lower() if category else None,
+                    "priority": priority.strip().lower() if priority else None,
+                    "channel": channel.strip().lower() if channel else None,
+                    "assigned_agent_id": parsed_aid,
+                },
+                "total_tickets": int(row_data.get("total_tickets") or 0),
+                "unassigned_count": int(row_data.get("unassigned_count") or 0),
+                "by_status": _parse_count_map(row_data.get("by_status")),
+                "by_priority": _parse_count_map(row_data.get("by_priority")),
+                "by_category": _parse_count_map(row_data.get("by_category")),
+                "by_channel": _parse_count_map(row_data.get("by_channel")),
+                "avg_csat_rating": _serialize_value(row_data.get("avg_csat_rating")),
+                "avg_first_response_minutes": _serialize_value(row_data.get("avg_first_response_minutes")),
+                "avg_resolution_minutes": _serialize_value(row_data.get("avg_resolution_minutes")),
+            }
+        )
 
     @classmethod
     async def create_ticket(
