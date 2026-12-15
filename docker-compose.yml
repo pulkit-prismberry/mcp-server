@@ -12,12 +12,15 @@ services:
     env_file:
       - .env
     environment:
-      - ENVIRONMENT=production
+      - ENVIRONMENT=${ENVIRONMENT:-production}
       - MCP_SERVER_NAME=Multi-Tenant Support AI
+      - DATABASE_URL=${MCP_DOCKER_DATABASE_URL:-postgresql://app_user:app_pass@postgres:5432/support_ai_db?sslmode=disable}
+      - DB_SSL_MODE=${MCP_DOCKER_DB_SSL_MODE:-disable}
+      - DB_SSL_ROOT_CERT=
       - MCP_TRANSPORT=streamable-http
       - MCP_HOST=0.0.0.0
       - MCP_PORT=8001
-      - MCP_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,mcp-server:*
+      - MCP_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,mcp-server:*,support_ai_mcp_server:*
       - DB_POOL_MIN_SIZE=1
       - DB_POOL_SIZE=5
       - REQUIRE_AUTH_CONTEXT=true
@@ -25,3 +28,20 @@ services:
       - INTERNAL_SERVICE_ID=mcp-service
       - INTERNAL_SERVICE_KEY=${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set}
       - BACKEND_URL=${BACKEND_URL:-http://backend:8000}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,os,urllib.request; req=urllib.request.Request('http://127.0.0.1:8001/mcp', data=json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'healthcheck','version':'1.0'}}}).encode(), headers={'Content-Type':'application/json','Accept':'application/json, text/event-stream','X-Internal-Service-Key':os.environ['INTERNAL_SERVICE_KEY']}, method='POST'); urllib.request.urlopen(req, timeout=3).read()"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - support_ai_network
+
+networks:
+  support_ai_network:
+    external: true
+    name: support_ai-backend_default
