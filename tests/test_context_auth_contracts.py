@@ -44,6 +44,8 @@ CANONICAL_TOOL_NAMES = [
     "add_internal_note",
     "add_ticket_message",
     "issue_refund",
+    "list_invoices",
+    "get_invoice_details",
 ]
 
 FORBIDDEN_SCHEMA_FIELDS = {

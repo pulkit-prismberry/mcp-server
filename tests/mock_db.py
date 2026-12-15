@@ -28,6 +28,7 @@ OTHER_ORG_A_TICKET_ID = "33bf10d3-0d0a-566e-b08c-73698f084744"
 DAVE_TICKET_ID = "ddddddd3-3333-3333-3333-333333333333"
 
 CHARLIE_INVOICE_ID = "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"
+OTHER_ORG_A_INVOICE_ID = "99999999-aaaa-4444-8888-111111111111"
 EVE_INVOICE_ID = "586d03f0-d8ff-5065-880e-f9be808a4cbd"
 
 
@@ -198,18 +199,39 @@ class MockPostgresState:
                 "id": CHARLIE_INVOICE_ID,
                 "org_id": ORG_A_ID,
                 "customer_id": CHARLIE_CUSTOMER_ID,
+                "ticket_id": CHARLIE_TICKET_ID,
+                "product_name": "AI Assistant Copilot",
                 "amount": Decimal("500.00"),
+                "currency": "USD",
                 "refunded_amount": Decimal("0.00"),
                 "status": "paid",
+                "created_at": now,
+                "updated_at": now,
+            },
+            OTHER_ORG_A_INVOICE_ID: {
+                "id": OTHER_ORG_A_INVOICE_ID,
+                "org_id": ORG_A_ID,
+                "customer_id": OTHER_ORG_A_CUSTOMER_ID,
+                "ticket_id": OTHER_ORG_A_TICKET_ID,
+                "product_name": "API Gateway Pro",
+                "amount": Decimal("250.00"),
+                "currency": "USD",
+                "refunded_amount": Decimal("50.00"),
+                "status": "partially_refunded",
+                "created_at": datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc),
                 "updated_at": now,
             },
             EVE_INVOICE_ID: {
                 "id": EVE_INVOICE_ID,
                 "org_id": ORG_B_ID,
                 "customer_id": ORG_B_CUSTOMER_ID,
+                "ticket_id": DAVE_TICKET_ID,
+                "product_name": "Database Cluster",
                 "amount": Decimal("300.00"),
+                "currency": "USD",
                 "refunded_amount": Decimal("0.00"),
                 "status": "paid",
+                "created_at": now,
                 "updated_at": now,
             },
         }
@@ -553,6 +575,15 @@ class _MockCursor:
             return
 
         # Invoices queries
+        if "FROM invoices WHERE id = %s AND org_id = %s AND customer_id = %s" in norm_sql:
+            inv_id, oid, cid = str(params[0]), str(params[1]), str(params[2])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            inv = st.invoices.get(inv_id)
+            if inv and inv["org_id"] == oid and inv["customer_id"] == cid:
+                self._rows = [dict(inv)]
+            return
+
         if "FROM invoices WHERE id = %s AND org_id = %s" in norm_sql:
             inv_id, oid = str(params[0]), str(params[1])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -560,6 +591,43 @@ class _MockCursor:
             inv = st.invoices.get(inv_id)
             if inv and inv["org_id"] == oid:
                 self._rows = [dict(inv)]
+            return
+
+        if "FROM invoices WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+            idx = 0
+            oid = str(params[idx]); idx += 1
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            cust_filter = None
+            if "customer_id = %s" in norm_sql:
+                cust_filter = str(params[idx]); idx += 1
+            ticket_filter = None
+            if "ticket_id = %s" in norm_sql:
+                ticket_filter = str(params[idx]); idx += 1
+            status_filter = None
+            if "LOWER(status) = %s" in norm_sql:
+                status_filter = str(params[idx]).lower(); idx += 1
+            product_term = None
+            if "product_name ILIKE %s" in norm_sql:
+                product_term = str(params[idx]).strip("%").lower(); idx += 1
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx])
+
+            matches = []
+            for inv in st.invoices.values():
+                if inv["org_id"] != oid:
+                    continue
+                if cust_filter is not None and inv["customer_id"] != cust_filter:
+                    continue
+                if ticket_filter is not None and inv.get("ticket_id") != ticket_filter:
+                    continue
+                if status_filter is not None and str(inv["status"]).lower() != status_filter:
+                    continue
+                if product_term is not None and product_term not in str(inv.get("product_name") or "").lower():
+                    continue
+                matches.append(dict(inv))
+            matches.sort(key=lambda r: r.get("created_at") or r["updated_at"], reverse=True)
+            self._rows = matches[offset : offset + limit]
             return
 
         if norm_sql.startswith("UPDATE invoices SET refunded_amount = %s"):

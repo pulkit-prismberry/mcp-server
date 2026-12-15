@@ -9,6 +9,11 @@ from typing import Any, Optional
 import uuid
 
 from db.connection import DatabaseManager, DatabaseUnavailableError
+from db.helpers import (
+    parse_uuid as _parse_uuid,
+    serialize_row as _serialize_row,
+    serialize_value as _serialize_value,
+)
 from utils.responses import error_response, success_response
 
 VALID_TRANSITIONS: dict[str, set[str]] = {
@@ -40,34 +45,6 @@ _TICKET_MESSAGES_AGG_SQL = (
     "WHERE m.ticket_id = tickets.id AND m.org_id = tickets.org_id"
     "), '[]'::json) AS messages"
 )
-
-
-def _serialize_value(val: Any) -> Any:
-    if isinstance(val, uuid.UUID):
-        return str(val)
-    if isinstance(val, datetime):
-        return val.isoformat()
-    if isinstance(val, Decimal):
-        return f"{val.quantize(Decimal('0.01'))}"
-    if isinstance(val, list):
-        return [_serialize_row(item) if isinstance(item, dict) else _serialize_value(item) for item in val]
-    if isinstance(val, dict):
-        return _serialize_row(val)
-    return val
-
-
-def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: _serialize_value(v) for k, v in row.items()}
-
-
-def _parse_uuid(value: Any, *, field_name: str) -> tuple[Optional[str], Optional[dict[str, Any]]]:
-    raw = str(value).strip() if value is not None else ""
-    if not raw:
-        return None, error_response("VALIDATION_ERROR", f"{field_name} is required.")
-    try:
-        return str(uuid.UUID(raw)), None
-    except ValueError:
-        return None, error_response("VALIDATION_ERROR", f"Invalid UUID format for '{field_name}'.")
 
 
 def _compute_request_hash(params: dict[str, Any]) -> str:

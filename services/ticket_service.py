@@ -8,11 +8,10 @@ from typing import Any, Optional
 from db.connection import DatabaseManager
 from db.ticket_repository import TicketRepository
 from services.billing_client import execute_refund_on_backend
+from services.common import resolve_caller as _resolve_caller
 from utils.auth import (
-    AuthVerificationError,
     get_request_idempotency_key,
     has_permission,
-    resolve_verified_user_context_async,
 )
 from utils.rbac import enforce_permissions
 from utils.responses import error_response
@@ -33,22 +32,6 @@ def _resolve_idempotency_key(idempotency_key: Optional[str]) -> Optional[str]:
     if isinstance(out_of_band, str) and out_of_band.strip():
         return out_of_band.strip()
     return None
-
-
-async def _resolve_caller(
-    user_context: Optional[Any],
-    internal_service_key: Optional[str] = None,
-) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Resolve and verify internal service auth + propagated caller context."""
-    try:
-        ctx = await resolve_verified_user_context_async(
-            user_context=user_context,
-            internal_service_key=internal_service_key,
-        )
-    except AuthVerificationError as exc:
-        return None, error_response(exc.code, exc.message)
-
-    return ctx, None
 
 
 class TicketService:

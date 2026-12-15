@@ -1,5 +1,6 @@
 """Tools package initialization and tool registration router (Contract v4.1)."""
 from typing import Any
+from tools.billing import get_invoice_details, list_invoices, register_billing_tools
 from tools.tickets import (
     add_internal_note,
     add_ticket_message,
@@ -19,6 +20,7 @@ from tools.tickets import (
 def register_tools(mcp: Any) -> None:
     """Register all canonical tools and health probes with the FastMCP server instance."""
     register_ticket_tools(mcp)
+    register_billing_tools(mcp)
 
 
 __all__ = [
@@ -31,9 +33,12 @@ __all__ = [
     "add_internal_note",
     "add_ticket_message",
     "issue_refund",
+    "list_invoices",
+    "get_invoice_details",
     "check_health",
     "check_liveness",
     "check_readiness",
     "register_ticket_tools",
+    "register_billing_tools",
 ]
 
