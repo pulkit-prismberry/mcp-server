@@ -460,6 +460,58 @@ class TicketRepository:
         return success_response(serialized)
 
     @classmethod
+    async def get_ticket_messages(
+        cls,
+        ticket_id: Any,
+        *,
+        org_id: str,
+        customer_id: Optional[str],
+        is_staff_read: bool,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
+        if tid_err:
+            return tid_err
+
+        if not is_staff_read and not customer_id:
+            return error_response("NOT_FOUND", "Ticket not found")
+
+        bounded_limit = max(1, min(int(limit or 50), 100))
+        bounded_offset = max(0, int(offset or 0))
+
+        try:
+            async with DatabaseManager.session(org_id=org_id) as cur:
+                if is_staff_read:
+                    await cur.execute(
+                        "SELECT id FROM tickets WHERE id = %s AND org_id = %s",
+                        (parsed_tid, org_id),
+                    )
+                else:
+                    await cur.execute(
+                        "SELECT id FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s",
+                        (parsed_tid, org_id, str(customer_id)),
+                    )
+                if not await cur.fetchone():
+                    return error_response("NOT_FOUND", "Ticket not found")
+
+                await cur.execute(
+                    """
+                    SELECT id, org_id, ticket_id, sender_type, sender_id, body, created_at
+                    FROM ticket_messages
+                    WHERE ticket_id = %s AND org_id = %s
+                    ORDER BY created_at ASC
+                    LIMIT %s OFFSET %s
+                    """,
+                    (parsed_tid, org_id, bounded_limit, bounded_offset),
+                )
+                rows = await cur.fetchall()
+        except DatabaseUnavailableError as exc:
+            return error_response(exc.code, exc.message)
+
+        return success_response([_serialize_row(r) for r in rows])
+
+    @classmethod
     async def get_internal_notes(
         cls,
         ticket_id: Any,

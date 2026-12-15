@@ -232,6 +232,46 @@ class TicketService:
         )
 
     # -----------------------------------------------------------------------
+    # Tool 5a: get_ticket_messages
+    # -----------------------------------------------------------------------
+
+    @classmethod
+    async def get_ticket_messages(
+        cls,
+        ticket_id: Any,
+        limit: int = 50,
+        offset: int = 0,
+        user_context: Optional[Any] = None,
+        internal_service_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Retrieve public conversation messages for a ticket directly from PostgreSQL."""
+        ctx, auth_err = await _resolve_caller(user_context, internal_service_key)
+        if auth_err:
+            return auth_err
+
+        denied = enforce_permissions(
+            ctx,
+            "ticket.read:org",
+            "ticket.read:own",
+            tool_name="get_ticket_messages",
+        )
+        if denied is not None:
+            return denied
+
+        tid = str(ticket_id).strip()
+        if not tid:
+            return error_response("VALIDATION_ERROR", "Ticket ID is required.")
+
+        return await TicketRepository.get_ticket_messages(
+            tid,
+            org_id=ctx["org_id"],
+            customer_id=ctx.get("customer_id"),
+            is_staff_read=has_permission(ctx, "ticket.read:org"),
+            limit=limit,
+            offset=offset,
+        )
+
+    # -----------------------------------------------------------------------
     # Tool 5: get_internal_notes
     # -----------------------------------------------------------------------
 

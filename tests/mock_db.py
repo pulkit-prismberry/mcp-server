@@ -407,6 +407,15 @@ class _MockCursor:
             return
 
         # Tickets queries
+        if "SELECT id FROM tickets WHERE id = %s AND org_id = %s AND customer_id = %s" in norm_sql:
+            tid, oid, cid = str(params[0]), str(params[1]), str(params[2])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            t = st.tickets.get(tid)
+            if t and t["org_id"] == oid and t["customer_id"] == cid:
+                self._rows = [{"id": t["id"]}]
+            return
+
         if "SELECT id FROM tickets WHERE id = %s AND org_id = %s" in norm_sql:
             tid, oid = str(params[0]), str(params[1])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -545,6 +554,17 @@ class _MockCursor:
                 if t["first_response_at"] is None:
                     t["first_response_at"] = now
                 t["updated_at"] = now
+            return
+
+        if "FROM ticket_messages WHERE ticket_id = %s AND org_id = %s" in norm_sql:
+            tid, oid, limit, offset = str(params[0]), str(params[1]), int(params[2]), int(params[3])
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            matches = [
+                dict(m) for m in st.ticket_messages if m["ticket_id"] == tid and m["org_id"] == oid
+            ]
+            matches.sort(key=lambda m: m["created_at"])
+            self._rows = matches[offset : offset + limit]
             return
 
         if "FROM ticket_notes WHERE ticket_id = %s AND org_id = %s" in norm_sql:

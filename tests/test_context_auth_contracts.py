@@ -40,6 +40,7 @@ CANONICAL_TOOL_NAMES = [
     "search_tickets",
     "create_ticket",
     "update_ticket_status",
+    "get_ticket_messages",
     "get_internal_notes",
     "add_internal_note",
     "add_ticket_message",

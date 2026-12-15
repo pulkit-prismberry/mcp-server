@@ -16,6 +16,7 @@ from tools.tickets import (
     create_ticket,
     get_internal_notes,
     get_ticket_details,
+    get_ticket_messages,
     issue_refund,
     search_tickets,
     update_ticket_status,
@@ -448,6 +449,113 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(m_conflict["success"])
         self.assertEqual(m_conflict["error"]["code"], "CONFLICT")
         self.assertEqual(len(self.state.ticket_messages), msg_count)
+
+    async def test_get_ticket_messages_scoping_pagination_and_privacy(self):
+        from data.mock_identities import DAVE_CONTEXT
+        from db.connection import DatabaseUnavailableError
+
+        # 1. Fail-closed auth & RBAC before DB
+        unauth = await get_ticket_messages(CHARLIE_TICKET_ID)
+        self.assertFalse(unauth["success"])
+        self.assertEqual(unauth["error"]["code"], "UNAUTHORIZED")
+        self.assertEqual(self.state.executed_queries, [])
+
+        no_perms_ctx = make_auth_context(
+            context={
+                "user_id": "99999999-9999-9999-9999-999999999999",
+                "org_id": ALICE_CONTEXT["org_id"],
+                "role": "Guest",
+                "permissions": [],
+                "is_active": True,
+            },
+            internal_service_key=_TEST_SERVICE_KEY,
+        )
+        denied = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=no_perms_ctx)
+        self.assertFalse(denied["success"])
+        self.assertEqual(denied["error"]["code"], "FORBIDDEN")
+        self.assertEqual(denied["error"]["details"]["tool"], "get_ticket_messages")
+        self.assertEqual(self.state.executed_queries, [])
+
+        # 2. Invalid UUID rejected before DB
+        bad_uuid = await get_ticket_messages("not-a-uuid", ctx=self.charlie_ctx)
+        self.assertFalse(bad_uuid["success"])
+        self.assertEqual(bad_uuid["error"]["code"], "VALIDATION_ERROR")
+        self.assertEqual(self.state.executed_queries, [])
+
+        # 3. Seed 3 public messages + 1 internal note on Charlie's ticket, plus 1 on another customer's ticket
+        await add_ticket_message(CHARLIE_TICKET_ID, "First customer message", sender_type="customer", ctx=self.charlie_ctx)
+        await add_ticket_message(CHARLIE_TICKET_ID, "Second staff reply", sender_type="support_agent", ctx=self.bob_ctx)
+        await add_ticket_message(CHARLIE_TICKET_ID, "Third AI follow-up", sender_type="ai_agent", ctx=self.bob_ctx)
+        await add_internal_note(CHARLIE_TICKET_ID, "Strictly private internal note", ctx=self.bob_ctx)
+        await add_ticket_message(OTHER_ORG_A_TICKET_ID, "Priya foreign message", sender_type="support_agent", ctx=self.bob_ctx)
+
+        # Charlie sees only chronological public messages (never internal notes)
+        charlie_msgs = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
+        self.assertTrue(charlie_msgs["success"], charlie_msgs)
+        self.assertEqual(
+            [m["body"] for m in charlie_msgs["data"]],
+            ["First customer message", "Second staff reply", "Third AI follow-up"],
+        )
+        self.assertEqual(
+            [m["sender_type"] for m in charlie_msgs["data"]],
+            ["customer", "support_agent", "ai_agent"],
+        )
+
+        # Pagination slices cleanly
+        page1 = await get_ticket_messages(CHARLIE_TICKET_ID, limit=2, offset=0, ctx=self.charlie_ctx)
+        self.assertTrue(page1["success"])
+        self.assertEqual([m["body"] for m in page1["data"]], ["First customer message", "Second staff reply"])
+
+        page2 = await get_ticket_messages(CHARLIE_TICKET_ID, limit=2, offset=2, ctx=self.charlie_ctx)
+        self.assertTrue(page2["success"])
+        self.assertEqual([m["body"] for m in page2["data"]], ["Third AI follow-up"])
+
+        page_empty = await get_ticket_messages(CHARLIE_TICKET_ID, limit=10, offset=5, ctx=self.charlie_ctx)
+        self.assertTrue(page_empty["success"])
+        self.assertEqual(page_empty["data"], [])
+
+        # Staff (ticket.read:org) reads any ticket in same org
+        staff_charlie = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=self.bob_ctx)
+        self.assertTrue(staff_charlie["success"])
+        self.assertEqual(len(staff_charlie["data"]), 3)
+
+        staff_other = await get_ticket_messages(OTHER_ORG_A_TICKET_ID, ctx=self.bob_ctx)
+        self.assertTrue(staff_other["success"])
+        self.assertEqual([m["body"] for m in staff_other["data"]], ["Priya foreign message"])
+
+        # Same-org foreign ticket, unlinked customer, and cross-org caller -> NOT_FOUND
+        charlie_foreign = await get_ticket_messages(OTHER_ORG_A_TICKET_ID, ctx=self.charlie_ctx)
+        self.assertFalse(charlie_foreign["success"])
+        self.assertEqual(charlie_foreign["error"]["code"], "NOT_FOUND")
+
+        unlinked_ctx = make_auth_context(
+            context={
+                "user_id": "ccccccc9-9999-9999-9999-999999999999",
+                "org_id": CHARLIE_CONTEXT["org_id"],
+                "customer_id": None,
+                "role": "End_Customer",
+                "permissions": ["ticket.read:own"],
+                "is_active": True,
+            },
+            internal_service_key=_TEST_SERVICE_KEY,
+        )
+        unlinked = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=unlinked_ctx)
+        self.assertFalse(unlinked["success"])
+        self.assertEqual(unlinked["error"]["code"], "NOT_FOUND")
+
+        dave_ctx = make_auth_context(context=DAVE_CONTEXT, internal_service_key=_TEST_SERVICE_KEY)
+        cross_org = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=dave_ctx)
+        self.assertFalse(cross_org["success"])
+        self.assertEqual(cross_org["error"]["code"], "NOT_FOUND")
+
+        # 4. DB unavailability maps to SERVICE_UNAVAILABLE
+        def failing_factory():
+            raise DatabaseUnavailableError("PostgreSQL unreachable")
+
+        DatabaseManager.set_connection_factory(failing_factory)
+        unavailable = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=self.bob_ctx)
+        self.assertFalse(unavailable["success"])
+        self.assertEqual(unavailable["error"]["code"], "SERVICE_UNAVAILABLE")
 
 
 class TestContractV41BillingRefunds(unittest.IsolatedAsyncioTestCase):

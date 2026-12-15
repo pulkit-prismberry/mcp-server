@@ -105,6 +105,24 @@ async def update_ticket_status(
         return error_response("INTERNAL_ERROR", f"Failed to update ticket status: {exc}")
 
 
+@require_permissions("ticket.read:org", "ticket.read:own")
+async def get_ticket_messages(
+    ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
+    limit: Annotated[Optional[int], Field(default=50, ge=1, le=100, description="Max public messages to return (default: 50).")] = 50,
+    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Retrieve public conversation messages for a ticket directly from PostgreSQL."""
+    try:
+        return await TicketService.get_ticket_messages(
+            ticket_id=ticket_id,
+            limit=limit or 50,
+            offset=offset or 0,
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to retrieve ticket messages: {exc}")
+
+
 @require_permissions(
     "ticket.note:read",
     message="Only staff with 'ticket.note:read' permission can read internal notes.",
@@ -213,6 +231,7 @@ def register_ticket_tools(mcp: Any) -> None:
     mcp.tool()(search_tickets)
     mcp.tool()(create_ticket)
     mcp.tool()(update_ticket_status)
+    mcp.tool()(get_ticket_messages)
     mcp.tool()(get_internal_notes)
     mcp.tool()(add_internal_note)
     mcp.tool()(add_ticket_message)
