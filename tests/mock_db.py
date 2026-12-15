@@ -121,16 +121,40 @@ class MockPostgresState:
                 "id": CHARLIE_CUSTOMER_ID,
                 "org_id": ORG_A_ID,
                 "user_id": CHARLIE_CONTEXT["user_id"],
+                "full_name": CHARLIE_CONTEXT["full_name"],
+                "email": CHARLIE_CONTEXT["email"],
+                "phone": "+1-555-0101",
+                "age": 29,
+                "gender": "non-binary",
+                "metadata": {"tier": "enterprise", "region": "us-east"},
+                "created_at": now,
+                "updated_at": now,
             },
             OTHER_ORG_A_CUSTOMER_ID: {
                 "id": OTHER_ORG_A_CUSTOMER_ID,
                 "org_id": ORG_A_ID,
                 "user_id": None,
+                "full_name": "Priya Patel",
+                "email": "priya@orga-client.com",
+                "phone": "+1-555-0199",
+                "age": 34,
+                "gender": "female",
+                "metadata": {"tier": "growth"},
+                "created_at": datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc),
+                "updated_at": now,
             },
             ORG_B_CUSTOMER_ID: {
                 "id": ORG_B_CUSTOMER_ID,
                 "org_id": ORG_B_ID,
                 "user_id": EVE_CONTEXT["user_id"],
+                "full_name": EVE_CONTEXT["full_name"],
+                "email": EVE_CONTEXT["email"],
+                "phone": "+1-555-0202",
+                "age": 31,
+                "gender": "female",
+                "metadata": {"tier": "pro"},
+                "created_at": now,
+                "updated_at": now,
             },
         }
 
@@ -351,7 +375,35 @@ class _MockCursor:
                 return
             c = st.customers.get(cid)
             if c and c["org_id"] == oid:
-                self._rows = [{"id": c["id"]}]
+                self._rows = [dict(c)]
+            return
+
+        if "FROM customers WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+            idx = 0
+            oid = str(params[idx]); idx += 1
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            query_term = None
+            if "(full_name ILIKE %s OR email ILIKE %s OR phone ILIKE %s)" in norm_sql:
+                query_term = str(params[idx]).strip("%").lower()
+                idx += 3
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx])
+
+            matches = []
+            for c in st.customers.values():
+                if c["org_id"] != oid:
+                    continue
+                if query_term is not None:
+                    haystack = " ".join(
+                        str(c.get(f) or "").lower()
+                        for f in ("full_name", "email", "phone")
+                    )
+                    if query_term not in haystack:
+                        continue
+                matches.append(dict(c))
+            matches.sort(key=lambda r: r.get("created_at") or r["updated_at"], reverse=True)
+            self._rows = matches[offset : offset + limit]
             return
 
         # Tickets queries

@@ -46,6 +46,8 @@ CANONICAL_TOOL_NAMES = [
     "issue_refund",
     "list_invoices",
     "get_invoice_details",
+    "search_customers",
+    "get_customer_profile",
 ]
 
 FORBIDDEN_SCHEMA_FIELDS = {
