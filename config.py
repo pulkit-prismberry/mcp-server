@@ -27,8 +27,24 @@ class Settings:
     MCP_ALLOWED_ORIGINS: str = os.getenv("MCP_ALLOWED_ORIGINS", "").strip()
 
     # Direct PostgreSQL Database Integration (AWS RDS / Neon / Local PostgreSQL)
-    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
-    DB_SSL_MODE: str = os.getenv("DB_SSL_MODE", "")
+    USE_RDS: bool = os.getenv("USE_RDS", "true").strip().lower() not in ("false", "0", "no")
+    LOCAL_DATABASE_URL: str = os.getenv(
+        "LOCAL_DATABASE_URL",
+        "postgresql://app_user:app_pass@localhost:5433/support_ai_db?sslmode=disable",
+    )
+    DATABASE_URL: str = (
+        os.getenv("DATABASE_URL", "")
+        if os.getenv("USE_RDS", "true").strip().lower() not in ("false", "0", "no")
+        else os.getenv(
+            "LOCAL_DATABASE_URL",
+            "postgresql://app_user:app_pass@localhost:5433/support_ai_db?sslmode=disable",
+        )
+    )
+    DB_SSL_MODE: str = (
+        os.getenv("DB_SSL_MODE", "")
+        if os.getenv("USE_RDS", "true").strip().lower() not in ("false", "0", "no")
+        else os.getenv("LOCAL_DB_SSL_MODE", "disable")
+    )
     DB_SSL_ROOT_CERT: str = os.getenv("DB_SSL_ROOT_CERT", "")
     DB_CONNECT_TIMEOUT: float = float(os.getenv("DB_CONNECT_TIMEOUT", "10.0"))
     # CONTRACTS v4.1 RDS pool budget: keep per-service pool bounded (DB_POOL_SIZE=5)
