@@ -27,25 +27,45 @@ async def list_invoices(
         Optional[str],
         Field(default=None, description="Optional product name substring filter."),
     ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Field(default="created_at_desc", description="created_at_desc | created_at_asc | amount_desc | amount_asc"),
+    ] = "created_at_desc",
+    cursor: Annotated[
+        Optional[str],
+        Field(default=None, description="Opaque keyset pagination cursor."),
+    ] = None,
+    page_size: Annotated[
+        Optional[int],
+        Field(default=None, ge=1, description="Maximum invoices per page (default: 10)."),
+    ] = None,
     limit: Annotated[
         Optional[int],
-        Field(default=10, ge=1, le=50, description="Maximum invoices to return (default: 10)."),
-    ] = 10,
+        Field(default=None, ge=1, description="Alias for page_size (default: 10)."),
+    ] = None,
     offset: Annotated[
         Optional[int],
-        Field(default=0, ge=0, description="Pagination offset."),
+        Field(default=0, ge=0, description="Deprecated offset parameter."),
     ] = 0,
+    include_total: Annotated[
+        Optional[bool],
+        Field(default=True, description="Include bounded total_count metadata."),
+    ] = True,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """List billing or customer invoices within caller scope directly from PostgreSQL."""
+    """List billing or customer invoices with cursor-based keyset pagination."""
     try:
         return await BillingService.list_invoices(
             customer_id=customer_id,
             ticket_id=ticket_id,
             status=status,
             product_name=product_name,
-            limit=limit or 10,
+            sort_order=sort_order or "created_at_desc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to list invoices: {exc}")

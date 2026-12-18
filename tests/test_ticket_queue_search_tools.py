@@ -69,20 +69,20 @@ class TestTicketQueueAndExpandedSearchTools(unittest.IsolatedAsyncioTestCase):
         # Default caller queue: Bob sees CHARLIE_TICKET_ID; Alice has 0 assigned
         bob_mine = await get_assigned_tickets(ctx=self.bob_ctx)
         self.assertTrue(bob_mine["success"], bob_mine)
-        self.assertEqual([t["id"] for t in bob_mine["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in bob_mine["data"]["items"]], [CHARLIE_TICKET_ID])
 
         alice_mine = await get_assigned_tickets(ctx=self.alice_ctx)
         self.assertTrue(alice_mine["success"])
-        self.assertEqual(alice_mine["data"], [])
+        self.assertEqual(alice_mine["data"]["items"], [])
 
         # Staff querying another agent in same org vs cross-org agent
         alice_looks_at_bob = await get_assigned_tickets(agent_id=BOB_CONTEXT["user_id"], ctx=self.alice_ctx)
         self.assertTrue(alice_looks_at_bob["success"])
-        self.assertEqual([t["id"] for t in alice_looks_at_bob["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in alice_looks_at_bob["data"]["items"]], [CHARLIE_TICKET_ID])
 
         cross_org_agent = await get_assigned_tickets(agent_id=DAVE_CONTEXT["user_id"], ctx=self.alice_ctx)
         self.assertTrue(cross_org_agent["success"])
-        self.assertEqual(cross_org_agent["data"], [])
+        self.assertEqual(cross_org_agent["data"]["items"], [])
 
         # unassigned_only overrides agent_id and scopes to caller's org
         org_a_unassigned = await get_assigned_tickets(
@@ -94,11 +94,11 @@ class TestTicketQueueAndExpandedSearchTools(unittest.IsolatedAsyncioTestCase):
             ctx=self.alice_ctx,
         )
         self.assertTrue(org_a_unassigned["success"])
-        self.assertEqual([t["id"] for t in org_a_unassigned["data"]], [OTHER_ORG_A_TICKET_ID])
+        self.assertEqual([t["id"] for t in org_a_unassigned["data"]["items"]], [OTHER_ORG_A_TICKET_ID])
 
         org_b_unassigned = await get_assigned_tickets(unassigned_only=True, ctx=self.dave_ctx)
         self.assertTrue(org_b_unassigned["success"])
-        self.assertEqual([t["id"] for t in org_b_unassigned["data"]], [DAVE_TICKET_ID])
+        self.assertEqual([t["id"] for t in org_b_unassigned["data"]["items"]], [DAVE_TICKET_ID])
 
     async def test_search_tickets_expanded_filters_and_scoping(self):
         self.state.tickets[CHARLIE_TICKET_ID]["created_at"] = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
@@ -107,19 +107,19 @@ class TestTicketQueueAndExpandedSearchTools(unittest.IsolatedAsyncioTestCase):
         # Staff filters: customer_id, assigned_to_me, assigned_agent_id, unassigned_only, channel, product_name, dates
         by_cust = await search_tickets(customer_id=OTHER_ORG_A_CUSTOMER_ID, ctx=self.alice_ctx)
         self.assertTrue(by_cust["success"])
-        self.assertEqual([t["id"] for t in by_cust["data"]], [OTHER_ORG_A_TICKET_ID])
+        self.assertEqual([t["id"] for t in by_cust["data"]["items"]], [OTHER_ORG_A_TICKET_ID])
 
         by_me = await search_tickets(assigned_to_me=True, ctx=self.bob_ctx)
         self.assertTrue(by_me["success"])
-        self.assertEqual([t["id"] for t in by_me["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in by_me["data"]["items"]], [CHARLIE_TICKET_ID])
 
         by_agent = await search_tickets(assigned_agent_id=BOB_CONTEXT["user_id"], ctx=self.alice_ctx)
         self.assertTrue(by_agent["success"])
-        self.assertEqual([t["id"] for t in by_agent["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in by_agent["data"]["items"]], [CHARLIE_TICKET_ID])
 
         by_unassigned = await search_tickets(unassigned_only=True, ctx=self.bob_ctx)
         self.assertTrue(by_unassigned["success"])
-        self.assertEqual([t["id"] for t in by_unassigned["data"]], [OTHER_ORG_A_TICKET_ID])
+        self.assertEqual([t["id"] for t in by_unassigned["data"]["items"]], [OTHER_ORG_A_TICKET_ID])
 
         by_channel_prod = await search_tickets(
             channel="EMAIL",
@@ -127,15 +127,15 @@ class TestTicketQueueAndExpandedSearchTools(unittest.IsolatedAsyncioTestCase):
             ctx=self.bob_ctx,
         )
         self.assertTrue(by_channel_prod["success"])
-        self.assertEqual([t["id"] for t in by_channel_prod["data"]], [OTHER_ORG_A_TICKET_ID])
+        self.assertEqual([t["id"] for t in by_channel_prod["data"]["items"]], [OTHER_ORG_A_TICKET_ID])
 
         after_only = await search_tickets(created_after="2026-11-18T00:00:00Z", ctx=self.alice_ctx)
         self.assertTrue(after_only["success"])
-        self.assertEqual([t["id"] for t in after_only["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in after_only["data"]["items"]], [CHARLIE_TICKET_ID])
 
         before_only = await search_tickets(created_before="2026-11-18", ctx=self.alice_ctx)
         self.assertTrue(before_only["success"])
-        self.assertEqual([t["id"] for t in before_only["data"]], [OTHER_ORG_A_TICKET_ID])
+        self.assertEqual([t["id"] for t in before_only["data"]["items"]], [OTHER_ORG_A_TICKET_ID])
 
         # Customer allowed to filter own tickets by channel/product/dates/own customer_id
         charlie_self = await search_tickets(
@@ -145,7 +145,7 @@ class TestTicketQueueAndExpandedSearchTools(unittest.IsolatedAsyncioTestCase):
             ctx=self.charlie_ctx,
         )
         self.assertTrue(charlie_self["success"])
-        self.assertEqual([t["id"] for t in charlie_self["data"]], [CHARLIE_TICKET_ID])
+        self.assertEqual([t["id"] for t in charlie_self["data"]["items"]], [CHARLIE_TICKET_ID])
 
     async def test_search_tickets_blocks_customer_staff_filters_and_validates_inputs(self):
         # Customer cannot use staff queue filters or query another customer_id

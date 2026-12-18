@@ -142,11 +142,11 @@ class TestContractV30TheCanonicalTools(unittest.IsolatedAsyncioTestCase):
     async def test_tool2_search_tickets(self):
         res1 = await search_tickets(query="renewal", category="billing", ctx=self.bob_ctx)
         self.assertTrue(res1.get("success"))
-        self.assertGreaterEqual(len(res1["data"]), 1)
+        self.assertGreaterEqual(len(res1["data"]["items"]), 1)
 
         res2 = await search_tickets(query="authentication", ctx=self.charlie_ctx)
         self.assertTrue(res2.get("success"))
-        self.assertEqual(len(res2["data"]), 0)
+        self.assertEqual(len(res2["data"]["items"]), 0)
 
     async def test_tool3_create_ticket(self):
         res1 = await create_ticket(

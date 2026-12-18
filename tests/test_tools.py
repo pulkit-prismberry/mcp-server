@@ -94,23 +94,23 @@ class TestSearchTickets(unittest.IsolatedAsyncioTestCase):
     async def test_search_all_default(self):
         result = await search_tickets(ctx=self.ctx)
         self.assertTrue(result["success"])
-        self.assertIsInstance(result["data"], list)
+        self.assertIsInstance(result["data"]["items"], list)
 
     async def test_search_by_query_matching(self):
         result = await search_tickets(query="subscription", ctx=self.ctx)
         self.assertTrue(result["success"])
-        self.assertGreaterEqual(len(result["data"]), 1)
+        self.assertGreaterEqual(len(result["data"]["items"]), 1)
 
     async def test_search_by_query_non_matching(self):
         result = await search_tickets(query="nonexistent_xyz_phrase", ctx=self.ctx)
         self.assertTrue(result["success"])
-        self.assertEqual(len(result["data"]), 0)
+        self.assertEqual(len(result["data"]["items"]), 0)
 
     async def test_search_by_status_and_category(self):
         result = await search_tickets(status="open", category="billing", ctx=self.ctx)
         self.assertTrue(result["success"])
-        self.assertGreaterEqual(len(result["data"]), 1)
-        for ticket in result["data"]:
+        self.assertGreaterEqual(len(result["data"]["items"]), 1)
+        for ticket in result["data"]["items"]:
             self.assertEqual(ticket["status"].lower(), "open")
             self.assertEqual(ticket["category"].lower(), "billing")
 
@@ -251,7 +251,7 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
 
         notes_res = await get_internal_notes(CHARLIE_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(notes_res["success"])
-        self.assertEqual([n["note"] for n in notes_res["data"]], ["First staff note", "Second staff note"])
+        self.assertEqual([n["note"] for n in notes_res["data"]["items"]], ["First staff note", "Second staff note"])
 
     async def test_add_ticket_message_rbac_and_ticket_details_messages(self):
         c_msg = await add_ticket_message(CHARLIE_TICKET_ID, "Customer follow-up", ctx=self.charlie_ctx)
@@ -532,35 +532,48 @@ class TestContractV41ToolsAndIdempotency(unittest.IsolatedAsyncioTestCase):
         charlie_msgs = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=self.charlie_ctx)
         self.assertTrue(charlie_msgs["success"], charlie_msgs)
         self.assertEqual(
-            [m["body"] for m in charlie_msgs["data"]],
+            [m["body"] for m in charlie_msgs["data"]["items"]],
             ["First customer message", "Second staff reply", "Third AI follow-up"],
         )
         self.assertEqual(
-            [m["sender_type"] for m in charlie_msgs["data"]],
+            [m["sender_type"] for m in charlie_msgs["data"]["items"]],
             ["customer", "support_agent", "ai_agent"],
         )
 
-        # Pagination slices cleanly
+        # Pagination slices cleanly (both cursor and legacy offset compatibility)
         page1 = await get_ticket_messages(CHARLIE_TICKET_ID, limit=2, offset=0, ctx=self.charlie_ctx)
         self.assertTrue(page1["success"])
-        self.assertEqual([m["body"] for m in page1["data"]], ["First customer message", "Second staff reply"])
+        self.assertEqual([m["body"] for m in page1["data"]["items"]], ["First customer message", "Second staff reply"])
+        self.assertTrue(page1["data"]["has_next"])
+        self.assertIsNotNone(page1["data"]["next_cursor"])
+
+        page2_cursor = await get_ticket_messages(
+            CHARLIE_TICKET_ID,
+            limit=2,
+            cursor=page1["data"]["next_cursor"],
+            ctx=self.charlie_ctx,
+        )
+        self.assertTrue(page2_cursor["success"], page2_cursor)
+        self.assertEqual([m["body"] for m in page2_cursor["data"]["items"]], ["Third AI follow-up"])
+        self.assertFalse(page2_cursor["data"]["has_next"])
+        self.assertTrue(page2_cursor["data"]["has_previous"])
 
         page2 = await get_ticket_messages(CHARLIE_TICKET_ID, limit=2, offset=2, ctx=self.charlie_ctx)
         self.assertTrue(page2["success"])
-        self.assertEqual([m["body"] for m in page2["data"]], ["Third AI follow-up"])
+        self.assertEqual([m["body"] for m in page2["data"]["items"]], ["Third AI follow-up"])
 
         page_empty = await get_ticket_messages(CHARLIE_TICKET_ID, limit=10, offset=5, ctx=self.charlie_ctx)
         self.assertTrue(page_empty["success"])
-        self.assertEqual(page_empty["data"], [])
+        self.assertEqual(page_empty["data"]["items"], [])
 
         # Staff (ticket.read:org) reads any ticket in same org
         staff_charlie = await get_ticket_messages(CHARLIE_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(staff_charlie["success"])
-        self.assertEqual(len(staff_charlie["data"]), 3)
+        self.assertEqual(len(staff_charlie["data"]["items"]), 3)
 
         staff_other = await get_ticket_messages(OTHER_ORG_A_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(staff_other["success"])
-        self.assertEqual([m["body"] for m in staff_other["data"]], ["Priya foreign message"])
+        self.assertEqual([m["body"] for m in staff_other["data"]["items"]], ["Priya foreign message"])
 
         # Same-org foreign ticket, unlinked customer, and cross-org caller -> NOT_FOUND
         charlie_foreign = await get_ticket_messages(OTHER_ORG_A_TICKET_ID, ctx=self.charlie_ctx)

@@ -38,6 +38,7 @@ _TEST_SERVICE_KEY = "test-svc-key-32-chars-minimum-123"
 CANONICAL_TOOL_NAMES = [
     "get_ticket_details",
     "search_tickets",
+    "count_tickets",
     "get_assigned_tickets",
     "get_ticket_summary",
     "create_ticket",
@@ -192,7 +193,7 @@ class TestConcurrencyAndIsolation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_bob["data"]["id"], OTHER_ORG_A_TICKET_ID)
 
         self.assertTrue(res_alice["success"])
-        self.assertIsInstance(res_alice["data"], list)
+        self.assertIsInstance(res_alice["data"]["items"], list)
 
 
 class TestContextVarLifecycleAndExceptions(unittest.IsolatedAsyncioTestCase):

@@ -48,20 +48,23 @@ class TestBillingReadTools(unittest.IsolatedAsyncioTestCase):
     async def test_list_invoices_staff_and_filters(self):
         all_org_a = await list_invoices(ctx=self.bob_ctx)
         self.assertTrue(all_org_a["success"])
-        self.assertEqual(len(all_org_a["data"]), 2)
-        returned_ids = {inv["id"] for inv in all_org_a["data"]}
+        items = all_org_a["data"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(all_org_a["data"]["total_count"], 2)
+        returned_ids = {inv["id"] for inv in items}
         self.assertEqual(returned_ids, {CHARLIE_INVOICE_ID, OTHER_ORG_A_INVOICE_ID})
         self.assertNotIn(EVE_INVOICE_ID, returned_ids)
 
         filtered_customer = await list_invoices(customer_id=OTHER_ORG_A_CUSTOMER_ID, ctx=self.alice_ctx)
         self.assertTrue(filtered_customer["success"])
-        self.assertEqual([inv["id"] for inv in filtered_customer["data"]], [OTHER_ORG_A_INVOICE_ID])
-        self.assertEqual(filtered_customer["data"][0]["remaining_balance"], "200.00")
-        self.assertTrue(filtered_customer["data"][0]["refund_eligible"])
+        fc_items = filtered_customer["data"]["items"]
+        self.assertEqual([inv["id"] for inv in fc_items], [OTHER_ORG_A_INVOICE_ID])
+        self.assertEqual(fc_items[0]["remaining_balance"], "200.00")
+        self.assertTrue(fc_items[0]["refund_eligible"])
 
         filtered_ticket = await list_invoices(ticket_id=CHARLIE_TICKET_ID, ctx=self.bob_ctx)
         self.assertTrue(filtered_ticket["success"])
-        self.assertEqual([inv["id"] for inv in filtered_ticket["data"]], [CHARLIE_INVOICE_ID])
+        self.assertEqual([inv["id"] for inv in filtered_ticket["data"]["items"]], [CHARLIE_INVOICE_ID])
 
         filtered_status_prod = await list_invoices(
             status="partially_refunded",
@@ -69,16 +72,16 @@ class TestBillingReadTools(unittest.IsolatedAsyncioTestCase):
             ctx=self.bob_ctx,
         )
         self.assertTrue(filtered_status_prod["success"])
-        self.assertEqual([inv["id"] for inv in filtered_status_prod["data"]], [OTHER_ORG_A_INVOICE_ID])
+        self.assertEqual([inv["id"] for inv in filtered_status_prod["data"]["items"]], [OTHER_ORG_A_INVOICE_ID])
 
     async def test_list_invoices_customer_self_scoped_and_blocks_foreign_customer_filter(self):
         own = await list_invoices(ctx=self.charlie_ctx)
         self.assertTrue(own["success"])
-        self.assertEqual([inv["id"] for inv in own["data"]], [CHARLIE_INVOICE_ID])
+        self.assertEqual([inv["id"] for inv in own["data"]["items"]], [CHARLIE_INVOICE_ID])
 
         own_explicit = await list_invoices(customer_id=CHARLIE_CUSTOMER_ID, ctx=self.charlie_ctx)
         self.assertTrue(own_explicit["success"])
-        self.assertEqual([inv["id"] for inv in own_explicit["data"]], [CHARLIE_INVOICE_ID])
+        self.assertEqual([inv["id"] for inv in own_explicit["data"]["items"]], [CHARLIE_INVOICE_ID])
 
         forbidden = await list_invoices(customer_id=OTHER_ORG_A_CUSTOMER_ID, ctx=self.charlie_ctx)
         self.assertFalse(forbidden["success"])

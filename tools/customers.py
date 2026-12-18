@@ -18,22 +18,42 @@ async def search_customers(
         Optional[str],
         Field(default=None, description="Search string matched against customer full name, email, or phone."),
     ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Field(default="created_at_desc", description="created_at_desc | created_at_asc | name_asc"),
+    ] = "created_at_desc",
+    cursor: Annotated[
+        Optional[str],
+        Field(default=None, description="Opaque keyset pagination cursor."),
+    ] = None,
+    page_size: Annotated[
+        Optional[int],
+        Field(default=None, ge=1, description="Maximum customer profiles per page (default: 10)."),
+    ] = None,
     limit: Annotated[
         Optional[int],
-        Field(default=10, ge=1, le=50, description="Maximum customer profiles to return (default: 10)."),
-    ] = 10,
+        Field(default=None, ge=1, description="Alias for page_size (default: 10)."),
+    ] = None,
     offset: Annotated[
         Optional[int],
-        Field(default=0, ge=0, description="Pagination offset."),
+        Field(default=0, ge=0, description="Deprecated offset parameter."),
     ] = 0,
+    include_total: Annotated[
+        Optional[bool],
+        Field(default=True, description="Include bounded total_count metadata."),
+    ] = True,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Search customer profiles within caller organization directly from PostgreSQL (staff-only)."""
+    """Search customer profiles within caller organization using cursor-based keyset pagination (staff-only)."""
     try:
         return await CustomerService.search_customers(
             query=query,
-            limit=limit or 10,
+            sort_order=sort_order or "created_at_desc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search customers: {exc}")

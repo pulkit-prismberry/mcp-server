@@ -49,8 +49,9 @@ class TestTicketService(unittest.IsolatedAsyncioTestCase):
             internal_service_key=_TEST_SERVICE_KEY,
         )
         self.assertTrue(res.get("success"))
-        self.assertGreaterEqual(len(res["data"]), 1)
-        self.assertEqual(res["data"][0]["category"], "billing")
+        items = res["data"]["items"]
+        self.assertGreaterEqual(len(items), 1)
+        self.assertEqual(items[0]["category"], "billing")
 
     async def test_fail_closed_service_key_required(self):
         res_missing = await TicketService.get_ticket(

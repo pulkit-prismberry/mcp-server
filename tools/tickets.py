@@ -33,8 +33,12 @@ async def search_tickets(
     status: Annotated[Optional[str], Field(default=None, description="Optional ticket status filter ('open', 'in_progress', 'resolved', 'closed').")] = None,
     priority: Annotated[Optional[str], Field(default=None, description="Optional priority filter ('low', 'medium', 'high', 'urgent').")] = None,
     category: Annotated[Optional[str], Field(default=None, description="Optional category filter.")] = None,
-    limit: Annotated[Optional[int], Field(default=10, ge=1, le=50, description="Max results to return (default: 10).")] = 10,
-    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    sort_order: Annotated[Optional[str], Field(default="created_at_desc", description="Deterministic sort order: created_at_desc, created_at_asc, updated_at_desc, updated_at_asc.")] = "created_at_desc",
+    cursor: Annotated[Optional[str], Field(default=None, description="Opaque keyset pagination cursor returned by a previous page.")] = None,
+    page_size: Annotated[Optional[int], Field(default=None, ge=1, description="Items per page (default: 10, max configurable).")] = None,
+    limit: Annotated[Optional[int], Field(default=None, ge=1, description="Alias for page_size (default: 10).")] = None,
+    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Deprecated offset parameter; prefer keyset cursor.")] = 0,
+    include_total: Annotated[Optional[bool], Field(default=True, description="Include bounded total_count metadata.")] = True,
     customer_id: Annotated[Optional[str], Field(default=None, description="Optional customer UUID filter (staff with ticket.read:org only).")] = None,
     assigned_to_me: Annotated[Optional[bool], Field(default=False, description="If true, filter to caller's assigned tickets (staff only).")] = False,
     assigned_agent_id: Annotated[Optional[str], Field(default=None, description="Optional assigned staff user UUID filter (staff only).")] = None,
@@ -45,15 +49,19 @@ async def search_tickets(
     created_before: Annotated[Optional[str], Field(default=None, description="Optional ISO-8601 upper bound on ticket creation timestamp.")] = None,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Search tickets within caller scope directly from PostgreSQL (returns list[dict] in data)."""
+    """Search tickets within caller scope using cursor-based keyset pagination."""
     try:
         return await TicketService.search_tickets(
             query=query,
             status=status,
             priority=priority,
             category=category,
-            limit=limit or 10,
+            sort_order=sort_order or "created_at_desc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
             customer_id=customer_id,
             assigned_to_me=bool(assigned_to_me),
             assigned_agent_id=assigned_agent_id,
@@ -65,6 +73,44 @@ async def search_tickets(
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to search tickets: {exc}")
+
+
+@require_permissions("ticket.read:org", "ticket.read:own")
+async def count_tickets(
+    query: Annotated[Optional[str], Field(default=None, description="Search term matched against title and description.")] = None,
+    status: Annotated[Optional[str], Field(default=None, description="Optional ticket status filter ('open', 'in_progress', 'resolved', 'closed').")] = None,
+    priority: Annotated[Optional[str], Field(default=None, description="Optional priority filter ('low', 'medium', 'high', 'urgent').")] = None,
+    category: Annotated[Optional[str], Field(default=None, description="Optional category filter.")] = None,
+    customer_id: Annotated[Optional[str], Field(default=None, description="Optional customer UUID filter (staff with ticket.read:org only).")] = None,
+    assigned_to_me: Annotated[Optional[bool], Field(default=False, description="If true, scope count to caller's assigned tickets (staff only).")] = False,
+    assigned_agent_id: Annotated[Optional[str], Field(default=None, description="Optional assigned staff user UUID filter (staff only).")] = None,
+    unassigned_only: Annotated[Optional[bool], Field(default=False, description="If true, count only unassigned tickets (staff only).")] = False,
+    channel: Annotated[Optional[str], Field(default=None, description="Optional intake channel filter ('chat', 'web', 'email', 'phone').")] = None,
+    product_name: Annotated[Optional[str], Field(default=None, description="Optional product name substring filter (case-insensitive).")] = None,
+    created_after: Annotated[Optional[str], Field(default=None, description="Optional ISO-8601 lower bound on ticket creation timestamp.")] = None,
+    created_before: Annotated[Optional[str], Field(default=None, description="Optional ISO-8601 upper bound on ticket creation timestamp.")] = None,
+    include_breakdown: Annotated[Optional[bool], Field(default=False, description="Include database-aggregated status, priority, category, and channel counts.")] = False,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Execute an authorized COUNT(*) query (and optional GROUP BY breakdown) matching caller scope."""
+    try:
+        return await TicketService.count_tickets(
+            query=query,
+            status=status,
+            priority=priority,
+            category=category,
+            customer_id=customer_id,
+            assigned_to_me=bool(assigned_to_me),
+            assigned_agent_id=assigned_agent_id,
+            unassigned_only=bool(unassigned_only),
+            channel=channel,
+            product_name=product_name,
+            created_after=created_after,
+            created_before=created_before,
+            include_breakdown=bool(include_breakdown),
+        )
+    except Exception as exc:
+        return error_response("INTERNAL_ERROR", f"Failed to count tickets: {exc}")
 
 
 @require_permissions(
@@ -92,14 +138,30 @@ async def get_assigned_tickets(
         Optional[str],
         Field(default=None, description="Optional category filter."),
     ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Field(default="created_at_desc", description="Deterministic sort order."),
+    ] = "created_at_desc",
+    cursor: Annotated[
+        Optional[str],
+        Field(default=None, description="Opaque keyset pagination cursor."),
+    ] = None,
+    page_size: Annotated[
+        Optional[int],
+        Field(default=None, ge=1, description="Items per page (default: 10)."),
+    ] = None,
     limit: Annotated[
         Optional[int],
-        Field(default=10, ge=1, le=50, description="Max results to return (default: 10)."),
-    ] = 10,
+        Field(default=None, ge=1, description="Alias for page_size (default: 10)."),
+    ] = None,
     offset: Annotated[
         Optional[int],
-        Field(default=0, ge=0, description="Pagination offset."),
+        Field(default=0, ge=0, description="Deprecated offset parameter."),
     ] = 0,
+    include_total: Annotated[
+        Optional[bool],
+        Field(default=True, description="Include bounded total_count metadata."),
+    ] = True,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
     """Retrieve tickets assigned to a staff agent or the unassigned organization queue."""
@@ -110,8 +172,12 @@ async def get_assigned_tickets(
             status=status,
             priority=priority,
             category=category,
-            limit=limit or 10,
+            sort_order=sort_order or "created_at_desc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve assigned tickets: {exc}")
@@ -125,6 +191,10 @@ async def get_ticket_summary(
     days: Annotated[
         Optional[int],
         Field(default=None, ge=1, le=365, description="Optional rolling lookback window in days (1-365)."),
+    ] = None,
+    status: Annotated[
+        Optional[str],
+        Field(default=None, description="Optional status filter ('open', 'in_progress', 'resolved', 'closed')."),
     ] = None,
     category: Annotated[
         Optional[str],
@@ -152,6 +222,7 @@ async def get_ticket_summary(
     try:
         return await TicketService.get_ticket_summary(
             days=days,
+            status=status,
             category=category,
             priority=priority,
             channel=channel,
@@ -219,16 +290,24 @@ async def update_ticket_status(
 @require_permissions("ticket.read:org", "ticket.read:own")
 async def get_ticket_messages(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
-    limit: Annotated[Optional[int], Field(default=50, ge=1, le=100, description="Max public messages to return (default: 50).")] = 50,
-    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    sort_order: Annotated[Optional[str], Field(default="created_at_asc", description="created_at_asc | created_at_desc")] = "created_at_asc",
+    cursor: Annotated[Optional[str], Field(default=None, description="Opaque keyset pagination cursor.")] = None,
+    page_size: Annotated[Optional[int], Field(default=None, ge=1, description="Items per page.")] = None,
+    limit: Annotated[Optional[int], Field(default=None, ge=1, description="Alias for page_size.")] = None,
+    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Deprecated offset parameter.")] = 0,
+    include_total: Annotated[Optional[bool], Field(default=True, description="Include bounded total_count metadata.")] = True,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Retrieve public conversation messages for a ticket directly from PostgreSQL."""
+    """Retrieve public conversation messages for a ticket with cursor-based keyset pagination."""
     try:
         return await TicketService.get_ticket_messages(
             ticket_id=ticket_id,
-            limit=limit or 50,
+            sort_order=sort_order or "created_at_asc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve ticket messages: {exc}")
@@ -240,16 +319,24 @@ async def get_ticket_messages(
 )
 async def get_internal_notes(
     ticket_id: Annotated[Union[str, int], Field(description="Target ticket UUID.")],
-    limit: Annotated[Optional[int], Field(default=50, ge=1, le=100, description="Max notes to return (default: 50).")] = 50,
-    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Pagination offset.")] = 0,
+    sort_order: Annotated[Optional[str], Field(default="created_at_asc", description="created_at_asc | created_at_desc")] = "created_at_asc",
+    cursor: Annotated[Optional[str], Field(default=None, description="Opaque keyset pagination cursor.")] = None,
+    page_size: Annotated[Optional[int], Field(default=None, ge=1, description="Items per page.")] = None,
+    limit: Annotated[Optional[int], Field(default=None, ge=1, description="Alias for page_size.")] = None,
+    offset: Annotated[Optional[int], Field(default=0, ge=0, description="Deprecated offset parameter.")] = 0,
+    include_total: Annotated[Optional[bool], Field(default=True, description="Include bounded total_count metadata.")] = True,
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
-    """Retrieve staff-only internal notes directly from PostgreSQL."""
+    """Retrieve staff-only internal notes directly from PostgreSQL with keyset pagination."""
     try:
         return await TicketService.get_internal_notes(
             ticket_id=ticket_id,
-            limit=limit or 50,
+            sort_order=sort_order or "created_at_asc",
+            cursor=cursor,
+            page_size=page_size,
+            limit=limit,
             offset=offset or 0,
+            include_total=True if include_total is None else bool(include_total),
         )
     except Exception as exc:
         return error_response("INTERNAL_ERROR", f"Failed to retrieve internal notes: {exc}")
@@ -340,6 +427,7 @@ def register_ticket_tools(mcp: Any) -> None:
     """Register all Contract v4.1 canonical tools and probes with the FastMCP server instance."""
     mcp.tool()(get_ticket_details)
     mcp.tool()(search_tickets)
+    mcp.tool()(count_tickets)
     mcp.tool()(get_assigned_tickets)
     mcp.tool()(get_ticket_summary)
     mcp.tool()(create_ticket)

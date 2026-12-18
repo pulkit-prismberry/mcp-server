@@ -14,6 +14,18 @@ from db.helpers import (
     serialize_row as _serialize_row,
     serialize_value as _serialize_value,
 )
+from utils.pagination import (
+    CursorValidationError,
+    SortColumnSpec,
+    canonicalize_filters,
+    compute_filter_hash,
+    decode_and_verify_cursor,
+    execute_keyset_paginated_query,
+    paginated_envelope,
+    resolve_page_size,
+    run_bounded_sql_count,
+    validate_sort_order,
+)
 from utils.responses import error_response, success_response
 
 VALID_TRANSITIONS: dict[str, set[str]] = {
@@ -236,6 +248,122 @@ async def _record_idempotency_result(
     )
 
 
+_TICKET_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_desc": [
+        SortColumnSpec("created_at", "created_at", descending=True, kind="datetime"),
+        SortColumnSpec("id", "id", descending=True, kind="uuid"),
+    ],
+    "created_at_asc": [
+        SortColumnSpec("created_at", "created_at", descending=False, kind="datetime"),
+        SortColumnSpec("id", "id", descending=False, kind="uuid"),
+    ],
+    "updated_at_desc": [
+        SortColumnSpec("updated_at", "updated_at", descending=True, kind="datetime"),
+        SortColumnSpec("id", "id", descending=True, kind="uuid"),
+    ],
+    "updated_at_asc": [
+        SortColumnSpec("updated_at", "updated_at", descending=False, kind="datetime"),
+        SortColumnSpec("id", "id", descending=False, kind="uuid"),
+    ],
+}
+
+_MESSAGE_SORT_SPECS: dict[str, list[SortColumnSpec]] = {
+    "created_at_asc": [
+        SortColumnSpec("created_at", "created_at", descending=False, kind="datetime"),
+        SortColumnSpec("id", "id", descending=False, kind="uuid"),
+    ],
+    "created_at_desc": [
+        SortColumnSpec("created_at", "created_at", descending=True, kind="datetime"),
+        SortColumnSpec("id", "id", descending=True, kind="uuid"),
+    ],
+}
+
+
+def _build_ticket_filter_clauses(
+    *,
+    org_id: str,
+    customer_id: Optional[str],
+    is_staff_read: bool,
+    query: Optional[str] = None,
+    status: Optional[str] = None,
+    priority: Optional[str] = None,
+    category: Optional[str] = None,
+    filter_customer_id: Optional[str] = None,
+    assigned_agent_id: Optional[str] = None,
+    unassigned_only: bool = False,
+    channel: Optional[str] = None,
+    product_name: Optional[str] = None,
+    created_after: Optional[datetime] = None,
+    created_before: Optional[datetime] = None,
+) -> tuple[list[str], list[Any], dict[str, Any]]:
+    """Build parameterized WHERE clauses + canonical applied_filters for tickets."""
+    conditions = ["org_id = %s"]
+    params: list[Any] = [org_id]
+
+    if not is_staff_read:
+        conditions.append("customer_id = %s")
+        params.append(customer_id)
+    else:
+        if filter_customer_id:
+            conditions.append("customer_id = %s")
+            params.append(filter_customer_id)
+        if unassigned_only:
+            conditions.append("assigned_agent_id IS NULL")
+        elif assigned_agent_id:
+            conditions.append("assigned_agent_id = %s")
+            params.append(assigned_agent_id)
+
+    norm_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
+    norm_priority = priority.strip().lower() if isinstance(priority, str) and priority.strip() else None
+    norm_category = category.strip().lower() if isinstance(category, str) and category.strip() else None
+    norm_channel = channel.strip().lower() if isinstance(channel, str) and channel.strip() else None
+    clean_product = product_name.strip() if isinstance(product_name, str) and product_name.strip() else None
+    clean_query = query.strip() if isinstance(query, str) and query.strip() else None
+
+    if norm_status:
+        conditions.append("LOWER(status) = %s")
+        params.append(norm_status)
+    if norm_priority:
+        conditions.append("LOWER(priority) = %s")
+        params.append(norm_priority)
+    if norm_category:
+        conditions.append("LOWER(category) = %s")
+        params.append(norm_category)
+    if norm_channel:
+        conditions.append("LOWER(channel) = %s")
+        params.append(norm_channel)
+    if clean_product:
+        conditions.append("product_name ILIKE %s")
+        params.append(f"%{clean_product}%")
+    if created_after is not None:
+        conditions.append("created_at >= %s")
+        params.append(created_after)
+    if created_before is not None:
+        conditions.append("created_at <= %s")
+        params.append(created_before)
+    if clean_query:
+        pattern = f"%{clean_query}%"
+        conditions.append("(title ILIKE %s OR description ILIKE %s)")
+        params.extend([pattern, pattern])
+
+    applied_filters = canonicalize_filters(
+        {
+            "query": clean_query,
+            "status": norm_status,
+            "priority": norm_priority,
+            "category": norm_category,
+            "customer_id": filter_customer_id if is_staff_read else None,
+            "assigned_agent_id": None if unassigned_only else (assigned_agent_id if is_staff_read else None),
+            "unassigned": True if (is_staff_read and unassigned_only) else None,
+            "channel": norm_channel,
+            "product_name": clean_product,
+            "created_after": created_after,
+            "created_before": created_before,
+        }
+    )
+    return conditions, params, applied_filters
+
+
 class TicketRepository:
     """Async PostgreSQL repository executing all ticket, message, note, and refund SQL queries directly."""
 
@@ -281,6 +409,8 @@ class TicketRepository:
         cls,
         *,
         org_id: str,
+        user_id: str,
+        scope_hash: str,
         customer_id: Optional[str],
         is_staff_read: bool,
         query: Optional[str] = None,
@@ -294,73 +424,192 @@ class TicketRepository:
         product_name: Optional[str] = None,
         created_after: Optional[datetime] = None,
         created_before: Optional[datetime] = None,
-        limit: int = 10,
+        sort_order: str = "created_at_desc",
+        cursor: Optional[str] = None,
+        page_size: Optional[int] = None,
+        limit: Optional[int] = None,
         offset: int = 0,
+        include_total: bool = True,
     ) -> dict[str, Any]:
-        if not is_staff_read and not customer_id:
-            return success_response([])
+        resolved_size, size_err = resolve_page_size(page_size, limit=limit)
+        if size_err:
+            return size_err
+        validated_sort, sort_err = validate_sort_order(sort_order, _TICKET_SORT_SPECS)
+        if sort_err:
+            return sort_err
 
-        bounded_limit = max(1, min(int(limit or 10), 50))
-        bounded_offset = max(0, int(offset or 0))
-
-        conditions = ["org_id = %s"]
-        params: list[Any] = [org_id]
-
-        if not is_staff_read:
-            conditions.append("customer_id = %s")
-            params.append(customer_id)
-        else:
-            if filter_customer_id:
-                conditions.append("customer_id = %s")
-                params.append(filter_customer_id)
-            if unassigned_only:
-                conditions.append("assigned_agent_id IS NULL")
-            elif assigned_agent_id:
-                conditions.append("assigned_agent_id = %s")
-                params.append(assigned_agent_id)
-
-        if status:
-            conditions.append("LOWER(status) = %s")
-            params.append(status.strip().lower())
-        if priority:
-            conditions.append("LOWER(priority) = %s")
-            params.append(priority.strip().lower())
-        if category:
-            conditions.append("LOWER(category) = %s")
-            params.append(category.strip().lower())
-        if channel:
-            conditions.append("LOWER(channel) = %s")
-            params.append(channel.strip().lower())
-        if product_name:
-            conditions.append("product_name ILIKE %s")
-            params.append(f"%{product_name.strip()}%")
-        if created_after is not None:
-            conditions.append("created_at >= %s")
-            params.append(created_after)
-        if created_before is not None:
-            conditions.append("created_at <= %s")
-            params.append(created_before)
-        if query:
-            pattern = f"%{query.strip()}%"
-            conditions.append("(title ILIKE %s OR description ILIKE %s)")
-            params.extend([pattern, pattern])
-
-        where_sql = " AND ".join(conditions)
-        sql = (
-            f"SELECT {_TICKET_COLUMNS} FROM tickets "
-            f"WHERE {where_sql} "
-            f"ORDER BY created_at DESC LIMIT %s OFFSET %s"
+        conditions, base_params, applied_filters = _build_ticket_filter_clauses(
+            org_id=org_id,
+            customer_id=customer_id,
+            is_staff_read=is_staff_read,
+            query=query,
+            status=status,
+            priority=priority,
+            category=category,
+            filter_customer_id=filter_customer_id,
+            assigned_agent_id=assigned_agent_id,
+            unassigned_only=unassigned_only,
+            channel=channel,
+            product_name=product_name,
+            created_after=created_after,
+            created_before=created_before,
         )
-        params.extend([bounded_limit, bounded_offset])
+
+        if not is_staff_read and not customer_id:
+            if cursor is not None and cursor.strip():
+                try:
+                    decode_and_verify_cursor(
+                        cursor,
+                        expected_resource="tickets",
+                        org_id=org_id,
+                        user_id=user_id,
+                        expected_scope_hash=scope_hash,
+                        expected_sort_order=validated_sort,
+                        expected_filter_hash=compute_filter_hash(applied_filters),
+                        specs=_TICKET_SORT_SPECS[validated_sort],
+                    )
+                except CursorValidationError as exc:
+                    return error_response(exc.code, exc.message)
+            return paginated_envelope(
+                items=[],
+                total_count=0,
+                page_size=resolved_size,
+                has_next=False,
+                has_previous=False,
+                next_cursor=None,
+                previous_cursor=None,
+                applied_filters=applied_filters,
+                sort_order=validated_sort,
+            )
+
+        bounded_offset = max(0, int(offset or 0))
+        where_sql = " AND ".join(conditions)
 
         try:
             async with DatabaseManager.session(org_id=org_id) as cur:
-                await cur.execute(sql, tuple(params))
-                rows = await cur.fetchall()
+                result = await execute_keyset_paginated_query(
+                    cur=cur,
+                    table_name="tickets",
+                    select_columns=_TICKET_COLUMNS,
+                    where_sql=where_sql,
+                    base_params=base_params,
+                    resource="tickets",
+                    org_id=org_id,
+                    user_id=user_id,
+                    scope_hash=scope_hash,
+                    sort_order=validated_sort,
+                    sort_specs=_TICKET_SORT_SPECS[validated_sort],
+                    applied_filters=applied_filters,
+                    page_size=resolved_size,
+                    cursor=cursor,
+                    legacy_offset=bounded_offset,
+                    include_total=include_total,
+                    serializer=_serialize_row,
+                )
+                if result.get("success") and is_staff_read:
+                    items = result["data"].get("items") or []
+                    cust_ids = sorted({str(it["customer_id"]) for it in items if it.get("customer_id")})
+                    if cust_ids:
+                        placeholders = ", ".join(["%s"] * len(cust_ids))
+                        await cur.execute(
+                            f"SELECT id, full_name, email FROM customers WHERE org_id = %s AND id IN ({placeholders})",
+                            tuple([org_id, *cust_ids]),
+                        )
+                        crows = await cur.fetchall()
+                        cmap = {str(c["id"]): c for c in crows}
+                        for it in items:
+                            cinfo = cmap.get(str(it.get("customer_id")))
+                            if cinfo:
+                                it["customer_name"] = cinfo.get("full_name")
+                                it["customer_email"] = cinfo.get("email")
+                return result
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
 
-        return success_response([_serialize_row(r) for r in rows])
+    @classmethod
+    async def count_tickets(
+        cls,
+        *,
+        org_id: str,
+        customer_id: Optional[str],
+        is_staff_read: bool,
+        query: Optional[str] = None,
+        status: Optional[str] = None,
+        priority: Optional[str] = None,
+        category: Optional[str] = None,
+        filter_customer_id: Optional[str] = None,
+        assigned_agent_id: Optional[str] = None,
+        unassigned_only: bool = False,
+        channel: Optional[str] = None,
+        product_name: Optional[str] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        include_breakdown: bool = False,
+    ) -> dict[str, Any]:
+        """Execute authorized SQL COUNT(*) and optional aggregate breakdowns without loading rows."""
+        conditions, params, applied_filters = _build_ticket_filter_clauses(
+            org_id=org_id,
+            customer_id=customer_id,
+            is_staff_read=is_staff_read,
+            query=query,
+            status=status,
+            priority=priority,
+            category=category,
+            filter_customer_id=filter_customer_id,
+            assigned_agent_id=assigned_agent_id,
+            unassigned_only=unassigned_only,
+            channel=channel,
+            product_name=product_name,
+            created_after=created_after,
+            created_before=created_before,
+        )
+        scope_label = "org" if is_staff_read else "own"
+        if not is_staff_read and not customer_id:
+            payload: dict[str, Any] = {
+                "total_count": 0,
+                "exact": True,
+                "applied_filters": applied_filters,
+                "scope": scope_label,
+            }
+            if include_breakdown:
+                payload.update({"by_status": {}, "by_priority": {}, "by_category": {}, "by_channel": {}})
+            return success_response(payload)
+
+        where_sql = " AND ".join(conditions)
+        try:
+            async with DatabaseManager.session(org_id=org_id) as cur:
+                total_count = await run_bounded_sql_count(
+                    cur,
+                    f"SELECT COUNT(*) AS total_count FROM tickets WHERE {where_sql}",
+                    params,
+                )
+                payload = {
+                    "total_count": total_count,
+                    "exact": total_count is not None,
+                    "applied_filters": applied_filters,
+                    "scope": scope_label,
+                }
+                if include_breakdown:
+                    agg_sql = f"""
+                    WITH filtered AS (
+                        SELECT status, priority, category, channel
+                        FROM tickets WHERE {where_sql}
+                    )
+                    SELECT
+                        COALESCE((SELECT json_object_agg(k, cnt) FROM (SELECT COALESCE(LOWER(status), 'unknown') AS k, COUNT(*)::int AS cnt FROM filtered GROUP BY COALESCE(LOWER(status), 'unknown')) s), '{{}}'::json) AS by_status,
+                        COALESCE((SELECT json_object_agg(k, cnt) FROM (SELECT COALESCE(LOWER(priority), 'unknown') AS k, COUNT(*)::int AS cnt FROM filtered GROUP BY COALESCE(LOWER(priority), 'unknown')) p), '{{}}'::json) AS by_priority,
+                        COALESCE((SELECT json_object_agg(k, cnt) FROM (SELECT COALESCE(LOWER(category), 'unknown') AS k, COUNT(*)::int AS cnt FROM filtered GROUP BY COALESCE(LOWER(category), 'unknown')) c), '{{}}'::json) AS by_category,
+                        COALESCE((SELECT json_object_agg(k, cnt) FROM (SELECT COALESCE(LOWER(channel), 'unknown') AS k, COUNT(*)::int AS cnt FROM filtered GROUP BY COALESCE(LOWER(channel), 'unknown')) ch), '{{}}'::json) AS by_channel
+                    """
+                    await cur.execute(agg_sql, tuple(params))
+                    agg_row = await cur.fetchone() or {}
+                    payload["by_status"] = _parse_count_map(agg_row.get("by_status"))
+                    payload["by_priority"] = _parse_count_map(agg_row.get("by_priority"))
+                    payload["by_category"] = _parse_count_map(agg_row.get("by_category"))
+                    payload["by_channel"] = _parse_count_map(agg_row.get("by_channel"))
+                return success_response(payload)
+        except DatabaseUnavailableError as exc:
+            return error_response(exc.code, exc.message)
 
     @classmethod
     async def get_ticket_summary(
@@ -368,6 +617,7 @@ class TicketRepository:
         *,
         org_id: str,
         days: Optional[int] = None,
+        status: Optional[str] = None,
         category: Optional[str] = None,
         priority: Optional[str] = None,
         channel: Optional[str] = None,
@@ -386,6 +636,9 @@ class TicketRepository:
         if days is not None:
             conditions.append("created_at >= NOW() - make_interval(days => %s)")
             params.append(int(days))
+        if status:
+            conditions.append("LOWER(status) = %s")
+            params.append(status.strip().lower())
         if category:
             conditions.append("LOWER(category) = %s")
             params.append(category.strip().lower())
@@ -494,6 +747,7 @@ class TicketRepository:
                 "org_id": org_id,
                 "filters": {
                     "days": int(days) if days is not None else None,
+                    "status": status.strip().lower() if status else None,
                     "category": category.strip().lower() if category else None,
                     "priority": priority.strip().lower() if priority else None,
                     "channel": channel.strip().lower() if channel else None,
@@ -792,10 +1046,16 @@ class TicketRepository:
         ticket_id: Any,
         *,
         org_id: str,
+        user_id: str,
+        scope_hash: str,
         customer_id: Optional[str],
         is_staff_read: bool,
-        limit: int = 50,
+        sort_order: str = "created_at_asc",
+        cursor: Optional[str] = None,
+        page_size: Optional[int] = None,
+        limit: Optional[int] = None,
         offset: int = 0,
+        include_total: bool = True,
     ) -> dict[str, Any]:
         parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
         if tid_err:
@@ -804,7 +1064,17 @@ class TicketRepository:
         if not is_staff_read and not customer_id:
             return error_response("NOT_FOUND", "Ticket not found")
 
-        bounded_limit = max(1, min(int(limit or 50), 100))
+        resolved_size, size_err = resolve_page_size(page_size, limit=limit)
+        if size_err:
+            return size_err
+        validated_sort, sort_err = validate_sort_order(
+            sort_order,
+            _MESSAGE_SORT_SPECS,
+            default="created_at_asc",
+        )
+        if sort_err:
+            return sort_err
+
         bounded_offset = max(0, int(offset or 0))
 
         try:
@@ -822,21 +1092,27 @@ class TicketRepository:
                 if not await cur.fetchone():
                     return error_response("NOT_FOUND", "Ticket not found")
 
-                await cur.execute(
-                    """
-                    SELECT id, org_id, ticket_id, sender_type, sender_id, body, created_at
-                    FROM ticket_messages
-                    WHERE ticket_id = %s AND org_id = %s
-                    ORDER BY created_at ASC
-                    LIMIT %s OFFSET %s
-                    """,
-                    (parsed_tid, org_id, bounded_limit, bounded_offset),
+                return await execute_keyset_paginated_query(
+                    cur=cur,
+                    table_name="ticket_messages",
+                    select_columns="id, org_id, ticket_id, sender_type, sender_id, body, created_at",
+                    where_sql="ticket_id = %s AND org_id = %s",
+                    base_params=[parsed_tid, org_id],
+                    resource="ticket_messages",
+                    org_id=org_id,
+                    user_id=user_id,
+                    scope_hash=scope_hash,
+                    sort_order=validated_sort,
+                    sort_specs=_MESSAGE_SORT_SPECS[validated_sort],
+                    applied_filters={"ticket_id": parsed_tid},
+                    page_size=resolved_size,
+                    cursor=cursor,
+                    legacy_offset=bounded_offset,
+                    include_total=include_total,
+                    serializer=_serialize_row,
                 )
-                rows = await cur.fetchall()
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
-
-        return success_response([_serialize_row(r) for r in rows])
 
     @classmethod
     async def get_internal_notes(
@@ -844,14 +1120,30 @@ class TicketRepository:
         ticket_id: Any,
         *,
         org_id: str,
-        limit: int = 50,
+        user_id: str,
+        scope_hash: str,
+        sort_order: str = "created_at_asc",
+        cursor: Optional[str] = None,
+        page_size: Optional[int] = None,
+        limit: Optional[int] = None,
         offset: int = 0,
+        include_total: bool = True,
     ) -> dict[str, Any]:
         parsed_tid, tid_err = _parse_uuid(ticket_id, field_name="ticket_id")
         if tid_err:
             return tid_err
 
-        bounded_limit = max(1, min(int(limit or 50), 100))
+        resolved_size, size_err = resolve_page_size(page_size, limit=limit)
+        if size_err:
+            return size_err
+        validated_sort, sort_err = validate_sort_order(
+            sort_order,
+            _MESSAGE_SORT_SPECS,
+            default="created_at_asc",
+        )
+        if sort_err:
+            return sort_err
+
         bounded_offset = max(0, int(offset or 0))
 
         try:
@@ -863,21 +1155,27 @@ class TicketRepository:
                 if not await cur.fetchone():
                     return error_response("NOT_FOUND", "Ticket not found")
 
-                await cur.execute(
-                    """
-                    SELECT id, ticket_id, org_id, author_id, note, created_at
-                    FROM ticket_notes
-                    WHERE ticket_id = %s AND org_id = %s
-                    ORDER BY created_at ASC
-                    LIMIT %s OFFSET %s
-                    """,
-                    (parsed_tid, org_id, bounded_limit, bounded_offset),
+                return await execute_keyset_paginated_query(
+                    cur=cur,
+                    table_name="ticket_notes",
+                    select_columns="id, ticket_id, org_id, author_id, note, created_at",
+                    where_sql="ticket_id = %s AND org_id = %s",
+                    base_params=[parsed_tid, org_id],
+                    resource="ticket_notes",
+                    org_id=org_id,
+                    user_id=user_id,
+                    scope_hash=scope_hash,
+                    sort_order=validated_sort,
+                    sort_specs=_MESSAGE_SORT_SPECS[validated_sort],
+                    applied_filters={"ticket_id": parsed_tid},
+                    page_size=resolved_size,
+                    cursor=cursor,
+                    legacy_offset=bounded_offset,
+                    include_total=include_total,
+                    serializer=_serialize_row,
                 )
-                rows = await cur.fetchall()
         except DatabaseUnavailableError as exc:
             return error_response(exc.code, exc.message)
-
-        return success_response([_serialize_row(r) for r in rows])
 
     @classmethod
     async def add_internal_note(

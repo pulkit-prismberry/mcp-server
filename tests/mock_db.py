@@ -339,6 +339,16 @@ class _MockCursor:
         self._rows = []
         self._idx = 0
 
+        if (
+            norm_sql.startswith("SAVEPOINT ")
+            or norm_sql.startswith("RELEASE SAVEPOINT ")
+            or norm_sql.startswith("ROLLBACK TO SAVEPOINT ")
+            or norm_sql.startswith("SET LOCAL statement_timeout")
+            or norm_sql == "RESET statement_timeout"
+        ):
+            self._rows = []
+            return
+
         if norm_sql == "SELECT 1 AS ok":
             self._rows = [{"ok": 1}]
             return
@@ -418,6 +428,22 @@ class _MockCursor:
                     return
             return
 
+        if "SELECT id, full_name, email FROM customers WHERE org_id = %s AND id IN (" in norm_sql:
+            oid = str(params[0])
+            wanted_ids = {str(x) for x in params[1:]}
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            self._rows = [
+                {
+                    "id": c["id"],
+                    "full_name": c["full_name"],
+                    "email": c["email"],
+                }
+                for c in st.customers.values()
+                if c["org_id"] == oid and c["id"] in wanted_ids
+            ]
+            return
+
         if "FROM customers WHERE id = %s AND org_id = %s" in norm_sql:
             cid, oid = str(params[0]), str(params[1])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -427,7 +453,16 @@ class _MockCursor:
                 self._rows = [dict(c)]
             return
 
-        if "FROM customers WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+        if (
+            ("FROM customers WHERE " in norm_sql)
+            and (
+                "SELECT COUNT(*) AS total_count FROM customers WHERE" in norm_sql
+                or "SELECT 1 FROM customers WHERE" in norm_sql
+                or "ORDER BY " in norm_sql
+            )
+            and "id = %s AND org_id = %s" not in norm_sql
+            and "user_id = %s AND org_id = %s" not in norm_sql
+        ):
             idx = 0
             oid = str(params[idx]); idx += 1
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -436,8 +471,6 @@ class _MockCursor:
             if "(full_name ILIKE %s OR email ILIKE %s OR phone ILIKE %s)" in norm_sql:
                 query_term = str(params[idx]).strip("%").lower()
                 idx += 3
-            limit = int(params[idx]); idx += 1
-            offset = int(params[idx])
 
             matches = []
             for c in st.customers.values():
@@ -451,17 +484,111 @@ class _MockCursor:
                     if query_term not in haystack:
                         continue
                 matches.append(dict(c))
-            matches.sort(key=lambda r: r.get("created_at") or r["updated_at"], reverse=True)
+
+            if norm_sql.startswith("SELECT COUNT(*) AS total_count FROM customers"):
+                self._rows = [{"total_count": len(matches)}]
+                return
+
+            ks_match = re.search(r"\((\w+), (\w+)\) ([<>]) \(%s, %s\)", norm_sql)
+            if ks_match:
+                c1, c2, op = ks_match.group(1), ks_match.group(2), ks_match.group(3)
+                k1, k2 = params[idx], params[idx + 1]
+                idx += 2
+                matches = [
+                    r for r in matches
+                    if (((r.get(c1), str(r.get(c2))) < (k1, str(k2))) if op == "<" else ((r.get(c1), str(r.get(c2))) > (k1, str(k2))))
+                ]
+
+            if norm_sql.startswith("SELECT 1 FROM customers"):
+                self._rows = [{"?column?": 1}] if matches else []
+                return
+
+            if "ORDER BY full_name ASC" in norm_sql:
+                matches.sort(key=lambda r: (str(r.get("full_name") or ""), str(r["id"])))
+            elif "ORDER BY created_at ASC" in norm_sql:
+                matches.sort(key=lambda r: (r.get("created_at") or r["updated_at"], str(r["id"])))
+            else:
+                matches.sort(key=lambda r: (r.get("created_at") or r["updated_at"], str(r["id"])), reverse=True)
+
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx]) if idx < len(params) else 0
             self._rows = matches[offset : offset + limit]
             return
 
-        # Tickets queries
+        # Tickets queries (summary + breakdown CTEs)
+        if norm_sql.startswith("WITH filtered AS") and "AS by_priority" in norm_sql and "AS by_status" in norm_sql and "total_tickets" not in norm_sql:
+            idx = 0
+            oid = str(params[idx]); idx += 1
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            cust_filter = None
+            if "customer_id = %s" in norm_sql:
+                cust_filter = str(params[idx]); idx += 1
+            unassigned_only = "assigned_agent_id IS NULL" in norm_sql
+            agent_filter = None
+            if not unassigned_only and "assigned_agent_id = %s" in norm_sql:
+                agent_filter = str(params[idx]); idx += 1
+            status_filter = str(params[idx]).lower() if "LOWER(status) = %s" in norm_sql else None
+            if status_filter is not None: idx += 1
+            priority_filter = str(params[idx]).lower() if "LOWER(priority) = %s" in norm_sql else None
+            if priority_filter is not None: idx += 1
+            category_filter = str(params[idx]).lower() if "LOWER(category) = %s" in norm_sql else None
+            if category_filter is not None: idx += 1
+            channel_filter = str(params[idx]).lower() if "LOWER(channel) = %s" in norm_sql else None
+            if channel_filter is not None: idx += 1
+            product_term = str(params[idx]).strip("%").lower() if "product_name ILIKE %s" in norm_sql else None
+            if product_term is not None: idx += 1
+            created_after = params[idx] if "created_at >= %s" in norm_sql else None
+            if created_after is not None: idx += 1
+            created_before = params[idx] if "created_at <= %s" in norm_sql else None
+            if created_before is not None: idx += 1
+            query_term = None
+            if "(title ILIKE %s OR description ILIKE %s)" in norm_sql:
+                query_term = str(params[idx]).strip("%").lower()
+                idx += 2
+
+            by_status: dict[str, int] = {}
+            by_priority: dict[str, int] = {}
+            by_category: dict[str, int] = {}
+            by_channel: dict[str, int] = {}
+            for t in st.tickets.values():
+                if t["org_id"] != oid: continue
+                if cust_filter is not None and t["customer_id"] != cust_filter: continue
+                if unassigned_only and t.get("assigned_agent_id") is not None: continue
+                if agent_filter is not None and t.get("assigned_agent_id") != agent_filter: continue
+                if status_filter is not None and t["status"].lower() != status_filter: continue
+                if priority_filter is not None and t["priority"].lower() != priority_filter: continue
+                if category_filter is not None and t["category"].lower() != category_filter: continue
+                if channel_filter is not None and str(t.get("channel") or "").lower() != channel_filter: continue
+                if product_term is not None and product_term not in str(t.get("product_name") or "").lower(): continue
+                if created_after is not None and t["created_at"] < created_after: continue
+                if created_before is not None and t["created_at"] > created_before: continue
+                if query_term is not None and query_term not in t["title"].lower() and query_term not in t["description"].lower(): continue
+                s_k = str(t.get("status") or "unknown").lower()
+                p_k = str(t.get("priority") or "unknown").lower()
+                c_k = str(t.get("category") or "unknown").lower()
+                ch_k = str(t.get("channel") or "unknown").lower()
+                by_status[s_k] = by_status.get(s_k, 0) + 1
+                by_priority[p_k] = by_priority.get(p_k, 0) + 1
+                by_category[c_k] = by_category.get(c_k, 0) + 1
+                by_channel[ch_k] = by_channel.get(ch_k, 0) + 1
+            self._rows = [{
+                "by_status": by_status,
+                "by_priority": by_priority,
+                "by_category": by_category,
+                "by_channel": by_channel,
+            }]
+            return
+
         if norm_sql.startswith("WITH filtered AS") and "AS by_status" in norm_sql:
             idx = 0
             oid = str(params[idx]); idx += 1
             cutoff = None
             if "make_interval(days => %s)" in norm_sql:
                 cutoff = datetime.now(timezone.utc) - timedelta(days=int(params[idx])); idx += 1
+            status_filter = None
+            if "LOWER(status) = %s" in norm_sql:
+                status_filter = str(params[idx]).lower(); idx += 1
             cat_filter = None
             if "LOWER(category) = %s" in norm_sql:
                 cat_filter = str(params[idx]).lower(); idx += 1
@@ -482,6 +609,8 @@ class _MockCursor:
                     if t["org_id"] != oid:
                         continue
                     if cutoff is not None and t["created_at"] < cutoff:
+                        continue
+                    if status_filter is not None and str(t.get("status") or "").lower() != status_filter:
                         continue
                     if cat_filter is not None and str(t.get("category") or "").lower() != cat_filter:
                         continue
@@ -593,7 +722,15 @@ class _MockCursor:
                 self._rows = [_ticket_with_messages(t)]
             return
 
-        if "FROM tickets WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+        if (
+            "FROM tickets WHERE " in norm_sql
+            and "id = %s AND org_id = %s" not in norm_sql
+            and (
+                norm_sql.startswith("SELECT COUNT(*) AS total_count FROM tickets")
+                or norm_sql.startswith("SELECT 1 FROM tickets")
+                or "ORDER BY " in norm_sql
+            )
+        ):
             idx = 0
             oid = str(params[idx]); idx += 1
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -631,8 +768,6 @@ class _MockCursor:
                 raw_pat = str(params[idx])
                 idx += 2
                 query_term = raw_pat.strip("%").lower()
-            limit = int(params[idx]); idx += 1
-            offset = int(params[idx])
 
             matches = []
             for t in st.tickets.values():
@@ -662,7 +797,36 @@ class _MockCursor:
                     if query_term not in t["title"].lower() and query_term not in t["description"].lower():
                         continue
                 matches.append(dict(t))
-            matches.sort(key=lambda r: r["created_at"], reverse=True)
+
+            if norm_sql.startswith("SELECT COUNT(*) AS total_count FROM tickets"):
+                self._rows = [{"total_count": len(matches)}]
+                return
+
+            ks_match = re.search(r"\((\w+), (\w+)\) ([<>]) \(%s, %s\)", norm_sql)
+            if ks_match:
+                c1, c2, op = ks_match.group(1), ks_match.group(2), ks_match.group(3)
+                k1, k2 = params[idx], params[idx + 1]
+                idx += 2
+                matches = [
+                    r for r in matches
+                    if (((r.get(c1), str(r.get(c2))) < (k1, str(k2))) if op == "<" else ((r.get(c1), str(r.get(c2))) > (k1, str(k2))))
+                ]
+
+            if norm_sql.startswith("SELECT 1 FROM tickets"):
+                self._rows = [{"?column?": 1}] if matches else []
+                return
+
+            if "ORDER BY updated_at ASC" in norm_sql:
+                matches.sort(key=lambda r: (r["updated_at"], str(r["id"])))
+            elif "ORDER BY updated_at DESC" in norm_sql:
+                matches.sort(key=lambda r: (r["updated_at"], str(r["id"])), reverse=True)
+            elif "ORDER BY created_at ASC" in norm_sql:
+                matches.sort(key=lambda r: (r["created_at"], str(r["id"])))
+            else:
+                matches.sort(key=lambda r: (r["created_at"], str(r["id"])), reverse=True)
+
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx]) if idx < len(params) else 0
             self._rows = matches[offset : offset + limit]
             return
 
@@ -785,24 +949,66 @@ class _MockCursor:
             return
 
         if "FROM ticket_messages WHERE ticket_id = %s AND org_id = %s" in norm_sql:
-            tid, oid, limit, offset = str(params[0]), str(params[1]), int(params[2]), int(params[3])
+            tid, oid = str(params[0]), str(params[1])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 return
             matches = [
                 dict(m) for m in st.ticket_messages if m["ticket_id"] == tid and m["org_id"] == oid
             ]
-            matches.sort(key=lambda m: m["created_at"])
+            if norm_sql.startswith("SELECT COUNT(*) AS total_count FROM ticket_messages"):
+                self._rows = [{"total_count": len(matches)}]
+                return
+            idx = 2
+            ks_match = re.search(r"\((\w+), (\w+)\) ([<>]) \(%s, %s\)", norm_sql)
+            if ks_match:
+                c1, c2, op = ks_match.group(1), ks_match.group(2), ks_match.group(3)
+                k1, k2 = params[idx], params[idx + 1]
+                idx += 2
+                matches = [
+                    r for r in matches
+                    if (((r.get(c1), str(r.get(c2))) < (k1, str(k2))) if op == "<" else ((r.get(c1), str(r.get(c2))) > (k1, str(k2))))
+                ]
+            if norm_sql.startswith("SELECT 1 FROM ticket_messages"):
+                self._rows = [{"?column?": 1}] if matches else []
+                return
+            if "ORDER BY created_at DESC" in norm_sql:
+                matches.sort(key=lambda m: (m["created_at"], str(m["id"])), reverse=True)
+            else:
+                matches.sort(key=lambda m: (m["created_at"], str(m["id"])))
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx]) if idx < len(params) else 0
             self._rows = matches[offset : offset + limit]
             return
 
         if "FROM ticket_notes WHERE ticket_id = %s AND org_id = %s" in norm_sql:
-            tid, oid, limit, offset = str(params[0]), str(params[1]), int(params[2]), int(params[3])
+            tid, oid = str(params[0]), str(params[1])
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
                 return
             matches = [
                 dict(n) for n in st.notes if n["ticket_id"] == tid and n["org_id"] == oid
             ]
-            matches.sort(key=lambda n: n["created_at"])
+            if norm_sql.startswith("SELECT COUNT(*) AS total_count FROM ticket_notes"):
+                self._rows = [{"total_count": len(matches)}]
+                return
+            idx = 2
+            ks_match = re.search(r"\((\w+), (\w+)\) ([<>]) \(%s, %s\)", norm_sql)
+            if ks_match:
+                c1, c2, op = ks_match.group(1), ks_match.group(2), ks_match.group(3)
+                k1, k2 = params[idx], params[idx + 1]
+                idx += 2
+                matches = [
+                    r for r in matches
+                    if (((r.get(c1), str(r.get(c2))) < (k1, str(k2))) if op == "<" else ((r.get(c1), str(r.get(c2))) > (k1, str(k2))))
+                ]
+            if norm_sql.startswith("SELECT 1 FROM ticket_notes"):
+                self._rows = [{"?column?": 1}] if matches else []
+                return
+            if "ORDER BY created_at DESC" in norm_sql:
+                matches.sort(key=lambda n: (n["created_at"], str(n["id"])), reverse=True)
+            else:
+                matches.sort(key=lambda n: (n["created_at"], str(n["id"])))
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx]) if idx < len(params) else 0
             self._rows = matches[offset : offset + limit]
             return
 
@@ -893,7 +1099,15 @@ class _MockCursor:
                 self._rows = [dict(inv)]
             return
 
-        if "FROM invoices WHERE " in norm_sql and "ORDER BY created_at DESC LIMIT %s OFFSET %s" in norm_sql:
+        if (
+            "FROM invoices WHERE " in norm_sql
+            and "id = %s AND org_id = %s" not in norm_sql
+            and (
+                norm_sql.startswith("SELECT COUNT(*) AS total_count FROM invoices")
+                or norm_sql.startswith("SELECT 1 FROM invoices")
+                or "ORDER BY " in norm_sql
+            )
+        ):
             idx = 0
             oid = str(params[idx]); idx += 1
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:
@@ -910,8 +1124,6 @@ class _MockCursor:
             product_term = None
             if "product_name ILIKE %s" in norm_sql:
                 product_term = str(params[idx]).strip("%").lower(); idx += 1
-            limit = int(params[idx]); idx += 1
-            offset = int(params[idx])
 
             matches = []
             for inv in st.invoices.values():
@@ -926,7 +1138,36 @@ class _MockCursor:
                 if product_term is not None and product_term not in str(inv.get("product_name") or "").lower():
                     continue
                 matches.append(dict(inv))
-            matches.sort(key=lambda r: r.get("created_at") or r["updated_at"], reverse=True)
+
+            if norm_sql.startswith("SELECT COUNT(*) AS total_count FROM invoices"):
+                self._rows = [{"total_count": len(matches)}]
+                return
+
+            ks_match = re.search(r"\((\w+), (\w+)\) ([<>]) \(%s, %s\)", norm_sql)
+            if ks_match:
+                c1, c2, op = ks_match.group(1), ks_match.group(2), ks_match.group(3)
+                k1, k2 = params[idx], params[idx + 1]
+                idx += 2
+                matches = [
+                    r for r in matches
+                    if (((r.get(c1), str(r.get(c2))) < (k1, str(k2))) if op == "<" else ((r.get(c1), str(r.get(c2))) > (k1, str(k2))))
+                ]
+
+            if norm_sql.startswith("SELECT 1 FROM invoices"):
+                self._rows = [{"?column?": 1}] if matches else []
+                return
+
+            if "ORDER BY amount ASC" in norm_sql:
+                matches.sort(key=lambda r: (Decimal(str(r["amount"])), str(r["id"])))
+            elif "ORDER BY amount DESC" in norm_sql:
+                matches.sort(key=lambda r: (Decimal(str(r["amount"])), str(r["id"])), reverse=True)
+            elif "ORDER BY created_at ASC" in norm_sql:
+                matches.sort(key=lambda r: (r.get("created_at") or r["updated_at"], str(r["id"])))
+            else:
+                matches.sort(key=lambda r: (r.get("created_at") or r["updated_at"], str(r["id"])), reverse=True)
+
+            limit = int(params[idx]); idx += 1
+            offset = int(params[idx]) if idx < len(params) else 0
             self._rows = matches[offset : offset + limit]
             return
 

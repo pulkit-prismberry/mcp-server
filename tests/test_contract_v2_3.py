@@ -113,12 +113,12 @@ class TestContractV23Tool2SearchTickets(unittest.IsolatedAsyncioTestCase):
     async def test_substring_search_matching(self):
         res = await search_tickets(query="renewal", ctx=self.bob_ctx)
         self.assertTrue(res.get("success"))
-        self.assertGreaterEqual(len(res["data"]), 1)
+        self.assertGreaterEqual(len(res["data"]["items"]), 1)
 
     async def test_charlie_searches_strictly_own_tickets(self):
         res = await search_tickets(query="authentication", ctx=self.charlie_ctx)
         self.assertTrue(res.get("success"))
-        self.assertEqual(len(res["data"]), 0)
+        self.assertEqual(len(res["data"]["items"]), 0)
 
 
 class TestContractV23Tool3CreateTicket(unittest.IsolatedAsyncioTestCase):

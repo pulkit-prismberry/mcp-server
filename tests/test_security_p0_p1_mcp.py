@@ -114,7 +114,10 @@ class TestMCPSecurityRemediation(unittest.IsolatedAsyncioTestCase):
             }
         ]
         cur = _make_cursor(
-            fetchone_vals=[{"id": "769a2504-7c6c-5950-88f9-6382cfeafd12"}],
+            fetchone_vals=[
+                {"id": "769a2504-7c6c-5950-88f9-6382cfeafd12"},
+                {"total_count": 1},
+            ],
             fetchall_vals=[note_rows],
         )
         with patch("db.ticket_repository.DatabaseManager.session", return_value=_FakeDBSession(cur)):
@@ -123,8 +126,9 @@ class TestMCPSecurityRemediation(unittest.IsolatedAsyncioTestCase):
                 ctx=staff_ctx,
             )
         self.assertTrue(res["success"])
-        self.assertEqual(len(res["data"]), 1)
-        self.assertIn("7-day refund window", res["data"][0]["note"])
+        self.assertEqual(len(res["data"]["items"]), 1)
+        self.assertEqual(res["data"]["total_count"], 1)
+        self.assertIn("7-day refund window", res["data"]["items"][0]["note"])
 
     async def test_f13_create_ticket_blocks_duplicate_active_title(self):
         """Duplicate active ticket title for same customer returns CONFLICT with existing_ticket_id."""

@@ -10,6 +10,7 @@ from tests.mock_db import CHARLIE_INVOICE_ID, CHARLIE_TICKET_ID, DAVE_TICKET_ID,
 from tools.tickets import (
     add_internal_note,
     add_ticket_message,
+    count_tickets,
     create_ticket,
     get_assigned_tickets,
     get_internal_notes,
@@ -104,6 +105,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         calls = [
             ("get_ticket_details", await get_ticket_details(CHARLIE_TICKET_ID, ctx=ctx)),
             ("search_tickets", await search_tickets(query="billing", ctx=ctx)),
+            ("count_tickets", await count_tickets(status="open", ctx=ctx)),
             ("get_assigned_tickets", await get_assigned_tickets(ctx=ctx)),
             ("get_ticket_summary", await get_ticket_summary(ctx=ctx)),
             ("create_ticket", await create_ticket(title="Blocked", description="Should be blocked before DB", ctx=ctx)),
@@ -183,6 +185,7 @@ class TestToolLevelRBACEnforcement(unittest.IsolatedAsyncioTestCase):
         expected = {
             "get_ticket_details",
             "search_tickets",
+            "count_tickets",
             "get_assigned_tickets",
             "get_ticket_summary",
             "create_ticket",

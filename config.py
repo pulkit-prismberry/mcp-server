@@ -61,6 +61,12 @@ class Settings:
     BACKEND_URL: str = os.getenv("BACKEND_URL", "").strip().rstrip("/")
     BACKEND_TIMEOUT: float = float(os.getenv("BACKEND_TIMEOUT", "15.0"))
 
+    # Cursor-Based Keyset Pagination Controls
+    DEFAULT_PAGE_SIZE: int = max(1, int(os.getenv("DEFAULT_PAGE_SIZE", "10")))
+    MAX_PAGE_SIZE: int = max(1, int(os.getenv("MAX_PAGE_SIZE", "50")))
+    PAGINATION_CURSOR_TTL_SECONDS: int = max(60, int(os.getenv("PAGINATION_CURSOR_TTL_SECONDS", "3600")))
+    PAGINATION_COUNT_STATEMENT_TIMEOUT_MS: int = max(100, int(os.getenv("PAGINATION_COUNT_STATEMENT_TIMEOUT_MS", "1500")))
+
 
 def require_internal_service_key() -> str:
     """Return configured non-empty INTERNAL_SERVICE_KEY or raise RuntimeError (fail-closed)."""

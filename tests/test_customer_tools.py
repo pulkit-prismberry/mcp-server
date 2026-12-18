@@ -45,25 +45,25 @@ class TestCustomerTools(unittest.IsolatedAsyncioTestCase):
     async def test_search_customers_staff_filters_and_org_isolation(self):
         all_org_a = await search_customers(ctx=self.bob_ctx)
         self.assertTrue(all_org_a["success"])
-        returned_ids = {c["id"] for c in all_org_a["data"]}
+        returned_ids = {c["id"] for c in all_org_a["data"]["items"]}
         self.assertEqual(returned_ids, {CHARLIE_CUSTOMER_ID, OTHER_ORG_A_CUSTOMER_ID})
         self.assertNotIn(ORG_B_CUSTOMER_ID, returned_ids)
 
         by_name = await search_customers(query="Priya", ctx=self.alice_ctx)
         self.assertTrue(by_name["success"])
-        self.assertEqual([c["id"] for c in by_name["data"]], [OTHER_ORG_A_CUSTOMER_ID])
+        self.assertEqual([c["id"] for c in by_name["data"]["items"]], [OTHER_ORG_A_CUSTOMER_ID])
 
         by_email = await search_customers(query="charlie@customer.com", ctx=self.bob_ctx)
         self.assertTrue(by_email["success"])
-        self.assertEqual([c["id"] for c in by_email["data"]], [CHARLIE_CUSTOMER_ID])
+        self.assertEqual([c["id"] for c in by_email["data"]["items"]], [CHARLIE_CUSTOMER_ID])
 
         by_phone = await search_customers(query="555-0199", ctx=self.bob_ctx)
         self.assertTrue(by_phone["success"])
-        self.assertEqual([c["id"] for c in by_phone["data"]], [OTHER_ORG_A_CUSTOMER_ID])
+        self.assertEqual([c["id"] for c in by_phone["data"]["items"]], [OTHER_ORG_A_CUSTOMER_ID])
 
         paginated = await search_customers(limit=1, offset=1, ctx=self.bob_ctx)
         self.assertTrue(paginated["success"])
-        self.assertEqual(len(paginated["data"]), 1)
+        self.assertEqual(len(paginated["data"]["items"]), 1)
 
     async def test_search_customers_strictly_blocked_for_end_customer_before_db(self):
         denied = await search_customers(query="Priya", ctx=self.charlie_ctx)
