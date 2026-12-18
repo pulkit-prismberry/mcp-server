@@ -701,6 +701,33 @@ class _MockCursor:
                 st.org_routing_state[oid]["last_assigned_agent_id"] = agent_id
             return
 
+        if "FROM tickets WHERE org_id = %s AND customer_id = %s AND status IN ('open', 'in_progress') AND LOWER(TRIM(title)) = LOWER(TRIM(%s))" in norm_sql:
+            oid, cid, title_val = str(params[0]), str(params[1]), str(params[2]).strip().lower()
+            if self._conn.rls_org_id and self._conn.rls_org_id != oid:
+                return
+            for t in st.tickets.values():
+                if (
+                    t["org_id"] == oid
+                    and t["customer_id"] == cid
+                    and t["status"] in ("open", "in_progress")
+                    and str(t.get("title") or "").strip().lower() == title_val
+                ):
+                    self._rows = [{"id": t["id"]}]
+                    return
+            self._rows = []
+            return
+
+        if "SELECT COUNT(*) AS recent_count FROM tickets" in norm_sql:
+            oid, cid = str(params[0]), str(params[1])
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
+            cnt = sum(
+                1
+                for t in st.tickets.values()
+                if t["org_id"] == oid and t["customer_id"] == cid and t["created_at"] >= cutoff
+            )
+            self._rows = [{"recent_count": cnt}]
+            return
+
         if norm_sql.startswith("INSERT INTO tickets "):
             new_id, oid, cid, assigned_agent_id, title, desc, cat, prio, channel, prod = params
             if self._conn.rls_org_id and self._conn.rls_org_id != oid:

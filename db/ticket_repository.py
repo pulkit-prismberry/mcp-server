@@ -592,6 +592,44 @@ class TicketRepository:
                         return error_response("FORBIDDEN", "Caller has no linked customer profile")
                     resolved_cust_id = str(caller_customer_id)
 
+                await cur.execute(
+                    """
+                    SELECT id FROM tickets
+                    WHERE org_id = %s
+                      AND customer_id = %s
+                      AND status IN ('open', 'in_progress')
+                      AND LOWER(TRIM(title)) = LOWER(TRIM(%s))
+                    LIMIT 1
+                    """,
+                    (org_id, resolved_cust_id, title),
+                )
+                duplicate_row = await cur.fetchone()
+                if duplicate_row is not None:
+                    dup_id = str(duplicate_row["id"] if isinstance(duplicate_row, dict) else duplicate_row[0])
+                    return error_response(
+                        "CONFLICT",
+                        f"An active ticket with this title already exists ({dup_id}).",
+                        details={"existing_ticket_id": dup_id},
+                    )
+
+                if not can_write_org:
+                    await cur.execute(
+                        """
+                        SELECT COUNT(*) AS recent_count FROM tickets
+                        WHERE org_id = %s
+                          AND customer_id = %s
+                          AND created_at >= NOW() - INTERVAL '60 seconds'
+                        """,
+                        (org_id, resolved_cust_id),
+                    )
+                    cnt_row = await cur.fetchone()
+                    recent_cnt = int((cnt_row["recent_count"] if isinstance(cnt_row, dict) else cnt_row[0]) or 0)
+                    if recent_cnt >= 10:
+                        return error_response(
+                            "RATE_LIMITED",
+                            "Too many tickets created in a short window. Please reuse an existing ticket or wait briefly.",
+                        )
+
                 assigned_agent_id = await _auto_pick_agent_id_in_tx(cur, org_id=org_id)
                 new_id = str(uuid.uuid4())
                 await cur.execute(
